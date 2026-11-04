@@ -1,0 +1,46 @@
+# Automação de Requisitante — Auditor
+
+Aplicativo Windows em Python/Tkinter com PyAutoGUI e reconhecimento por imagem. A versão executável consulta as publicações do GitHub enquanto fica aberta e oferece a atualização quando encontra uma versão mais nova.
+
+## Instalação simples
+
+### Usando o pacote de uma publicação do GitHub
+
+1. Baixe e extraia `AutomacaoRequisitanteAuditor_vX.Y.Z.zip`.
+2. Execute `INSTALAR.bat`.
+3. Use o atalho **Automação de Requisitante** criado na área de trabalho.
+
+O instalador copia o aplicativo para `%LOCALAPPDATA%\Programs\AutomacaoRequisitanteAuditor`, sem pedir permissão de administrador.
+
+### Gerando e instalando localmente
+
+No Windows com Python 3.12 instalado, execute `GERAR_EXE.bat`. Depois execute `INSTALAR.bat`. O executável será criado em `dist` e instalado na pasta local do usuário.
+
+## Publicar uma versão
+
+1. Altere `APP_VERSION` em `automacao_requisitante.py` (por exemplo, `1.0.1`).
+2. Execute `PUBLICAR_GITHUB.bat` e informe a mensagem do commit.
+3. Informe a mesma versão para criar a tag. O GitHub Actions compila o `.exe` e cria uma publicação com o executável e um ZIP instalável.
+
+Na primeira execução, o Git pode solicitar autenticação. O repositório está configurado no BAT como `https://github.com/JoseLuiz095/Automacao-Requisitante.git`.
+
+## Atualizações
+
+O app consulta a publicação mais recente na abertura e a cada 10 minutos. Quando existe versão posterior, mostra **Atualizar aplicativo**. No executável instalado, esse botão baixa o `.exe`, fecha o aplicativo, substitui a versão instalada e reabre o programa. O histórico de cadastros fica em `%LOCALAPPDATA%\AutomacaoRequisitanteAuditor` e não é removido durante uma atualização.
+
+## Fluxo no Auditor
+
+1. Abre **Sistemas → Produtos → Diversos** e seleciona cada filial do intervalo inclusivo.
+2. Abre a aba **Requisitante**. Se a pesquisa inicial informar que não há registros, fecha a mensagem e continua.
+3. Clica no **+**, preenche os campos e pausa para revisão.
+4. Depois da aprovação, localiza e clica no **V** vermelho. Só prossegue quando o V deixa de aparecer ativo.
+5. Fecha o formulário e escolhe **Não p/ todos** na pergunta sobre alterações da tabela. O V já confirmou a linha; então a automação avança para a próxima filial.
+
+Se o código já estiver cadastrado, a inclusão duplicada é descartada e o intervalo continua. O mapeamento visual foi feito para resolução de 1920 × 1080. Não use mouse ou teclado durante os trechos automatizados.
+
+## Requisitos de publicação
+
+- Git for Windows para enviar commits e tags.
+- Permissão de gravação no repositório GitHub.
+- GitHub Actions habilitado para compilar e publicar os releases a partir das tags `v*`.
+- Python 3.12 no Windows somente para gerar o executável localmente; quem instala pelo ZIP de release não precisa de Python.
