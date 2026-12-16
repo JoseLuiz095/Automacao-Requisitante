@@ -63,26 +63,46 @@ if errorlevel 1 (
   echo Nenhuma alteracao nova para commit.
 )
 
-git push -u origin main
-if errorlevel 1 goto :erro
-
 echo.
-echo Codigo enviado para %REPO_NAME%.
-echo Para criar uma publicacao instalavel, informe a versao APP_VERSION do codigo (ex.: 1.0.4).
+echo Para criar uma publicacao instalavel, informe a versao APP_VERSION do codigo (ex.: 1.0.5).
+set "VERSAO="
 set /p "VERSAO=Versao para tag/release (ENTER para nao criar release agora): "
-if not defined VERSAO goto :fim
+if not defined VERSAO goto :enviar_main
+if /i "!VERSAO:~0,1!"=="v" set "VERSAO=!VERSAO:~1!"
+echo(!VERSAO!| findstr /r "^[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*$" >nul
+if errorlevel 1 goto :versao_invalida
 
-git rev-parse "v%VERSAO%" >nul 2>nul
+git rev-parse "refs/tags/v!VERSAO!" >nul 2>nul
 if not errorlevel 1 (
-  echo A tag v%VERSAO% ja existe localmente. Escolha uma versao nova.
+  echo A tag v!VERSAO! ja existe localmente. Informe uma versao nova.
   pause
   exit /b 1
 )
-git tag -a "v%VERSAO%" -m "Release v%VERSAO%"
+
+set "TAG_CHECK=%TEMP%\Automacao-Requisitante-tag-%RANDOM%.txt"
+git ls-remote --tags origin "refs/tags/v!VERSAO!" >"!TAG_CHECK!" 2>nul
+if errorlevel 1 (
+  del "!TAG_CHECK!" >nul 2>nul
+  goto :erro
+)
+for %%F in ("!TAG_CHECK!") do if %%~zF GTR 0 (
+  del "!TAG_CHECK!" >nul 2>nul
+  echo A tag v!VERSAO! ja existe no GitHub. Informe uma versao nova.
+  pause
+  exit /b 1
+)
+del "!TAG_CHECK!" >nul 2>nul
+
+:enviar_main
+git push -u origin main
 if errorlevel 1 goto :erro
-git push origin "v%VERSAO%"
+echo Codigo enviado para %REPO_NAME%.
+if not defined VERSAO goto :fim
+git tag -a "v!VERSAO!" -m "Release v!VERSAO!"
 if errorlevel 1 goto :erro
-echo Tag v%VERSAO% enviada. O GitHub Actions vai gerar o executavel e a publicacao.
+git push origin "v!VERSAO!"
+if errorlevel 1 goto :erro
+echo Tag v!VERSAO! enviada. O GitHub Actions vai gerar o executavel e a publicacao.
 
 :fim
 pause
@@ -99,6 +119,11 @@ exit /b 1
 echo.
 echo A main do GitHub possui commits que ainda nao estao no clone local.
 echo Atualize o clone com git pull --rebase origin main e reaplique suas alteracoes.
+pause
+exit /b 1
+
+:versao_invalida
+echo Informe a versao no formato 1.0.5, somente com numeros e pontos.
 pause
 exit /b 1
 

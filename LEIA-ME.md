@@ -19,14 +19,14 @@ No Windows com Python 3.12 instalado, execute `GERAR_EXE.bat`. Depois execute `I
 ## Publicar uma versão
 
 1. Faça as alterações em um clone do repositório (`git clone https://github.com/JoseLuiz095/Automacao-Requisitante.git`). Uma pasta extraída de ZIP não possui o histórico necessário para publicar.
-2. Incremente `APP_VERSION` em `automacao_requisitante.py` (por exemplo, de `1.0.4` para `1.0.5`).
+2. Incremente `APP_VERSION` em `automacao_requisitante.py` (por exemplo, de `1.0.5` para `1.0.6`).
 3. Execute `PUBLICAR_GITHUB.bat` e informe a mensagem do commit e a versão da publicação. O GitHub Actions compila o `.exe` e cria uma publicação com o executável e um ZIP instalável.
 
 Na primeira execução, o Git pode solicitar autenticação. O repositório está configurado no BAT como `https://github.com/JoseLuiz095/Automacao-Requisitante.git`.
 
 ## Atualizações
 
-O app consulta a publicação mais recente na abertura e a cada 10 minutos. Quando existe versão posterior, mostra **Atualizar aplicativo**. No executável instalado, esse botão baixa o `.exe`, fecha o aplicativo, substitui a versão instalada e reabre o programa. O histórico de cadastros fica em `%LOCALAPPDATA%\AutomacaoRequisitanteAuditor` e não é removido durante uma atualização.
+O app consulta a publicação mais recente na abertura e a cada 10 minutos. Quando existe versão posterior, mostra **Atualizar aplicativo**. No executável instalado, esse botão baixa o `.exe`, confere o tamanho publicado, fecha o aplicativo, tenta substituir o arquivo com novas tentativas e reabre o programa. O histórico de cadastros fica em `%LOCALAPPDATA%\AutomacaoRequisitanteAuditor` e não é removido durante uma atualização.
 
 ## Fluxo no Auditor
 
@@ -34,13 +34,17 @@ O app consulta a publicação mais recente na abertura e a cada 10 minutos. Quan
 2. Abre a aba **Requisitante**. Se a pesquisa inicial informar que não há registros, fecha a mensagem e continua.
 3. Clica no **+**, preenche os campos e confirma a linha automaticamente pelo **V** vermelho.
 4. Diferencia o V vermelho habilitado do V cinza desabilitado comparando os dois ícones em cores.
-5. Fecha o formulário, trata a confirmação conhecida do Auditor e abre a próxima filial sem solicitar aprovação individual.
+5. Se o V concluir a linha, fecha o formulário e trata a confirmação geral do Auditor; se a linha continuar pendente, confirma o salvamento automaticamente antes de seguir.
 
-Se o código já estiver cadastrado — seja ao preencher o código ou ao salvar a linha — a inclusão daquela filial é descartada e a automação segue para a próxima filial. Validações ou janelas não reconhecidas interrompem o lote e exibem o motivo para evitar avançar com dados incertos. O mapeamento visual foi feito para resolução de 1920 × 1080. Não use mouse ou teclado durante os trechos automatizados.
+Se o código já estiver cadastrado — ao preencher, confirmar ou salvar a linha — a inclusão daquela filial é descartada e a automação segue para a próxima. Validações ou janelas não reconhecidas interrompem o lote e mostram filial, etapa e motivo. A tela de configuração se adapta a áreas menores com rolagem; durante o lote, os campos ficam bloqueados e o histórico registra o resultado por filial. O mapeamento visual do Auditor continua exigindo resolução de 1920 × 1080. Não use mouse ou teclado durante os trechos automatizados.
 
 ## Correções da versão 1.0.4
 
 A automação não solicita revisão individual antes de salvar cada filial. A detecção do botão **V** compara os ícones vermelho e cinza para validar o estado após o clique. A validação de duplicidade reconhece mensagens indicando que já existe outro registro e permite continuar o lote na filial seguinte. Alertas desconhecidos continuam interrompendo o lote e mostram o motivo. O script de publicação verifica se a pasta tem histórico compatível com a `main` remota antes de tentar enviar. O workflow de release usa a versão do Python configurada em `actions/setup-python` para compilar o executável.
+
+## Melhorias da versão 1.0.5
+
+A tela ganhou cabeçalho visual, rolagem e redimensionamento. O andamento mostra filiais concluídas e o status da filial atual; os campos ficam bloqueados durante a automação e a conclusão apresenta quantidades gravadas e duplicadas. O histórico pode ser exportado para CSV. Se o V permanecer ativo, o programa tenta confirmar automaticamente a gravação pendente antes de avançar. O atualizador valida o tamanho do executável e repete tentativas de substituição. O publicador verifica tags locais e remotas antes de enviar a versão.
 
 ## Requisitos de publicação
 

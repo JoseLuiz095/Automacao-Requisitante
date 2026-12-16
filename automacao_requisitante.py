@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import json
 import re
 import threading
@@ -18,9 +19,9 @@ from ctypes import wintypes
 from datetime import datetime
 from pathlib import Path
 import tkinter as tk
-from tkinter import messagebox, ttk
+from tkinter import filedialog, messagebox, ttk
 
-APP_VERSION = "1.0.4"
+APP_VERSION = "1.0.5"
 APP_NAME = f"Automação de Requisitante — Auditor v{APP_VERSION}"
 GITHUB_REPO = "JoseLuiz095/Automacao-Requisitante"
 GITHUB_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -86,8 +87,9 @@ class RequisitanteApp(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(APP_NAME)
-        self.geometry("860x835")
-        self.minsize(800, 780)
+        self.geometry("960x880")
+        self.minsize(760, 640)
+        self.resizable(True, True)
         self.configure(bg="#eef2f7")
         self.start_branch_var = tk.StringVar()
         self.end_branch_var = tk.StringVar()
@@ -96,6 +98,10 @@ class RequisitanteApp(tk.Tk):
         self.check_var = tk.BooleanVar(value=True)
         self.preview_var = tk.StringVar()
         self.status_var = tk.StringVar(value="Preencha os dados e revise o intervalo antes de iniciar.")
+        self.progress_var = tk.DoubleVar(value=0)
+        self.progress_summary_var = tk.StringVar(value="Nenhuma filial processada.")
+        self.current_branch_var = tk.StringVar(value="O andamento do lote aparecerá aqui.")
+        self._form_widgets = []
         self._build()
         for var in (self.start_branch_var, self.end_branch_var, self.code_var, self.section_var, self.check_var):
             var.trace_add("write", self._update_preview)
@@ -109,8 +115,12 @@ class RequisitanteApp(tk.Tk):
         style.theme_use("clam")
         style.configure("TFrame", background="#eef2f7")
         style.configure("Card.TFrame", background="#ffffff")
+        style.configure("Header.TFrame", background="#17365d")
         style.configure("TLabel", background="#eef2f7", foreground="#233044", font=("Segoe UI", 10))
         style.configure("Card.TLabel", background="#ffffff", foreground="#233044", font=("Segoe UI", 10))
+        style.configure("HeaderTitle.TLabel", background="#17365d", foreground="#ffffff", font=("Segoe UI", 21, "bold"))
+        style.configure("HeaderSubtitle.TLabel", background="#17365d", foreground="#dce8f5", font=("Segoe UI", 10))
+        style.configure("Version.TLabel", background="#274b73", foreground="#ffffff", font=("Segoe UI", 9, "bold"), padding=(9, 5))
         style.configure("Title.TLabel", background="#eef2f7", foreground="#14345b", font=("Segoe UI", 21, "bold"))
         style.configure("Subtitle.TLabel", background="#eef2f7", foreground="#53657b", font=("Segoe UI", 10))
         style.configure("Section.TLabel", background="#ffffff", foreground="#17365d", font=("Segoe UI", 12, "bold"))
@@ -119,11 +129,33 @@ class RequisitanteApp(tk.Tk):
         style.configure("Primary.TButton", font=("Segoe UI", 10, "bold"), padding=(14, 9))
         style.configure("TEntry", padding=7)
         style.configure("TCombobox", padding=7)
+        style.configure("Horizontal.TProgressbar", troughcolor="#dbe4ef", background="#2474b5", thickness=12)
 
-        outer = ttk.Frame(self, padding=(26, 22))
-        outer.pack(fill="both", expand=True)
-        ttk.Label(outer, text="Cadastro de requisitante", style="Title.TLabel").pack(anchor="w")
-        ttk.Label(outer, text=f"Auditor • automação assistida por PyAutoGUI • versão {APP_VERSION}", style="Subtitle.TLabel").pack(anchor="w", pady=(3, 16))
+        shell = ttk.Frame(self)
+        shell.pack(fill="both", expand=True)
+        canvas = tk.Canvas(shell, bg="#eef2f7", highlightthickness=0)
+        scrollbar = ttk.Scrollbar(shell, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+        outer = ttk.Frame(canvas, padding=(22, 18))
+        content_id = canvas.create_window((0, 0), window=outer, anchor="nw")
+        outer.bind("<Configure>", lambda _event: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda event: canvas.itemconfigure(content_id, width=event.width))
+
+        def scroll_form(event):
+            hovered = self.winfo_containing(event.x_root, event.y_root)
+            if hovered is not None and str(hovered).startswith(str(canvas)):
+                canvas.yview_scroll(int(-event.delta / 120), "units")
+
+        canvas.bind_all("<MouseWheel>", scroll_form)
+
+        header = ttk.Frame(outer, style="Header.TFrame", padding=(18, 14))
+        header.pack(fill="x", pady=(0, 12))
+        header.columnconfigure(0, weight=1)
+        ttk.Label(header, text="Cadastro de requisitante", style="HeaderTitle.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(header, text=f"Auditor • automação assistida • versão {APP_VERSION}", style="HeaderSubtitle.TLabel").grid(row=1, column=0, sticky="w", pady=(3, 0))
+        ttk.Label(header, text=f"v{APP_VERSION}", style="Version.TLabel").grid(row=0, column=1, rowspan=2, sticky="e", padx=(12, 0))
 
         branch_card = ttk.Frame(outer, style="Card.TFrame", padding=17)
         branch_card.pack(fill="x", pady=(0, 12))
@@ -144,31 +176,48 @@ class RequisitanteApp(tk.Tk):
         ttk.Label(data_card, text="2. Preencha os dados do requisitante", style="Section.TLabel").grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 10))
         ttk.Label(data_card, text="Código do requisitante *", style="Card.TLabel").grid(row=1, column=0, sticky="w")
         ttk.Label(data_card, text="Código da seção (opcional)", style="Card.TLabel").grid(row=1, column=1, sticky="w", padx=(14, 0))
-        ttk.Entry(data_card, textvariable=self.code_var).grid(row=2, column=0, sticky="ew", pady=(4, 10), padx=(0, 14))
-        ttk.Entry(data_card, textvariable=self.section_var).grid(row=2, column=1, sticky="ew", pady=(4, 10), padx=(14, 0))
-        ttk.Checkbutton(data_card, text="Marcar ‘Somente requisitar para este requisitante quando seu usuário estiver logado’", variable=self.check_var).grid(row=3, column=0, columnspan=2, sticky="w")
+        self.code_entry = ttk.Entry(data_card, textvariable=self.code_var)
+        self.code_entry.grid(row=2, column=0, sticky="ew", pady=(4, 10), padx=(0, 14))
+        self.section_entry = ttk.Entry(data_card, textvariable=self.section_var)
+        self.section_entry.grid(row=2, column=1, sticky="ew", pady=(4, 10), padx=(14, 0))
+        self.check_button = ttk.Checkbutton(
+            data_card,
+            text="Marcar ‘Somente requisitar para este requisitante quando seu usuário estiver logado’",
+            variable=self.check_var,
+        )
+        self.check_button.grid(row=3, column=0, columnspan=2, sticky="w")
+        self._form_widgets = [self.start_combo, self.end_combo, self.code_entry, self.section_entry, self.check_button]
         data_card.columnconfigure(0, weight=1)
         data_card.columnconfigure(1, weight=1)
 
         preview_card = ttk.Frame(outer, style="Card.TFrame", padding=17)
         preview_card.pack(fill="x", pady=(0, 12))
         ttk.Label(preview_card, text="3. Prévia antes da automação", style="Section.TLabel").pack(anchor="w", pady=(0, 7))
-        ttk.Label(preview_card, textvariable=self.preview_var, style="Card.TLabel", justify="left", wraplength=770).pack(anchor="w")
-        ttk.Label(preview_card, text="Padrões do vídeo: situação Ativo; almoxarifados, origem, destino e operações em branco.", style="Hint.TLabel", wraplength=770).pack(anchor="w", pady=(8, 0))
+        ttk.Label(preview_card, textvariable=self.preview_var, style="Card.TLabel", justify="left", wraplength=840).pack(anchor="w")
+        ttk.Label(preview_card, text="Padrões do vídeo: situação Ativo; almoxarifados, origem, destino e operações em branco.", style="Hint.TLabel", wraplength=840).pack(anchor="w", pady=(8, 0))
 
         flow = ttk.Frame(outer, style="Card.TFrame", padding=15)
         flow.pack(fill="x")
         ttk.Label(flow, text="Como o bot vai executar", style="Section.TLabel").pack(anchor="w", pady=(0, 5))
         ttk.Label(flow, text=(
             "Sistemas → Produtos → Diversos → seleciona cada filial → aba Requisitante → preenche e salva os dados.\n"
-            "Depois de iniciar, o bot salva e segue para a próxima filial automaticamente. Cadastros duplicados são ignorados; alertas não reconhecidos interrompem o lote para revisão."
-        ), style="Card.TLabel", wraplength=770).pack(anchor="w")
+            "O lote salva e segue automaticamente. Duplicidades são registradas e ignoradas; alertas desconhecidos interrompem o fluxo para revisão."
+        ), style="Card.TLabel", wraplength=840).pack(anchor="w")
+
+        progress_card = ttk.Frame(outer, style="Card.TFrame", padding=15)
+        progress_card.pack(fill="x", pady=(12, 0))
+        ttk.Label(progress_card, text="Acompanhamento do lote", style="Section.TLabel").pack(anchor="w", pady=(0, 6))
+        ttk.Label(progress_card, textvariable=self.progress_summary_var, style="Card.TLabel").pack(anchor="w")
+        self.progress_bar = ttk.Progressbar(progress_card, orient="horizontal", mode="determinate", maximum=1, variable=self.progress_var)
+        self.progress_bar.pack(fill="x", pady=(8, 5))
+        ttk.Label(progress_card, textvariable=self.current_branch_var, style="Hint.TLabel", wraplength=840).pack(anchor="w")
 
         buttons = ttk.Frame(outer)
         buttons.pack(fill="x", pady=(14, 8))
         self.start_button = ttk.Button(buttons, text="Iniciar automação", style="Primary.TButton", command=self.start)
         self.start_button.pack(side="left")
-        ttk.Button(buttons, text="Limpar", command=self.clear).pack(side="left", padx=8)
+        self.clear_button = ttk.Button(buttons, text="Limpar", command=self.clear)
+        self.clear_button.pack(side="left", padx=8)
         ttk.Button(buttons, text="Histórico", command=self.show_history).pack(side="right")
         ttk.Label(outer, textvariable=self.status_var, style="Subtitle.TLabel", wraplength=800).pack(anchor="w")
         update_row = ttk.Frame(outer)
@@ -209,6 +258,19 @@ class RequisitanteApp(tk.Tk):
         self.section_var.set("")
         self.check_var.set(True)
         self.status_var.set("Preencha os dados e revise o intervalo antes de iniciar.")
+        self.progress_var.set(0)
+        self.progress_bar.configure(maximum=1)
+        self.progress_summary_var.set("Nenhuma filial processada.")
+        self.current_branch_var.set("O andamento do lote aparecerá aqui.")
+
+    def _set_form_enabled(self, enabled):
+        for widget in self._form_widgets:
+            if isinstance(widget, ttk.Combobox):
+                widget.configure(state="readonly" if enabled else "disabled")
+            else:
+                widget.configure(state="normal" if enabled else "disabled")
+        self.start_button.configure(state="normal" if enabled else "disabled")
+        self.clear_button.configure(state="normal" if enabled else "disabled")
 
     def start(self):
         branches = self._selected_range()
@@ -220,14 +282,21 @@ class RequisitanteApp(tk.Tk):
         if not code.isascii() or not code.isalnum() or (section and (not section.isascii() or not section.isalnum())):
             messagebox.showwarning("Formato não suportado", "Use letras sem acento e números nos campos que o bot digita.", parent=self)
             return
-        branch_names = "\n".join(f"• {item['label']}" for item in branches)
-        summary = (f"Filiais ({len(branches)}):\n{branch_names}\n\nCódigo do requisitante: {code}\n"
-                   f"Seção: {section or '(em branco)'}\nSituação: Ativo\nCheckbox: {'marcado' if self.check_var.get() else 'desmarcado'}\n\n"
-                   "Depois de iniciar, o bot preencherá e salvará cada filial automaticamente. Cadastros duplicados serão ignorados; alertas não reconhecidos interromperão o lote. Iniciar?")
-        if not messagebox.askokcancel("Confirme os dados", summary, parent=self):
+        summary = (
+            f"Intervalo: {branches[0]['label']} até {branches[-1]['label']} ({len(branches)} filial(is))\n"
+            f"Requisitante: {code}\nSeção: {section or '(em branco)'}\n"
+            f"Situação: Ativo\nCheckbox: {'marcado' if self.check_var.get() else 'desmarcado'}\n\n"
+            "O bot salvará cada filial e seguirá automaticamente; duplicidades serão ignoradas.\n"
+            "Antes de iniciar, deixe o Auditor na tela principal e não use mouse/teclado durante o lote.\n\n"
+            "Confirme somente o início do lote:"
+        )
+        if not messagebox.askokcancel("Revisar e iniciar", summary, parent=self):
             return
-        if not messagebox.askokcancel("Prepare o Auditor", "Deixe o Auditor na tela principal, sem menus abertos.\n\nDurante a execução automática, não use o mouse nem o teclado até o processamento terminar ou pausar por uma situação não reconhecida.", parent=self):
-            return
+        self.progress_bar.configure(maximum=len(branches))
+        self.progress_var.set(0)
+        self.progress_summary_var.set(f"0 de {len(branches)} filiais processadas.")
+        self.current_branch_var.set("Preparando o Auditor…")
+        self._set_form_enabled(False)
         self.start_button.configure(state="disabled")
         self.status_var.set("Aguardando 5 segundos para iniciar...")
         self.iconify()
@@ -324,12 +393,28 @@ class RequisitanteApp(tk.Tk):
             )
         x, y, width, height, _ = match
         pyautogui.click(x + width // 2, y + height // 2)
-        if not self._wait_checkmark_inactive(pyautogui, timeout=8):
-            state, _, active_score, inactive_score = self._checkmark_state(pyautogui)
-            raise RuntimeError(
-                f"Cliquei no V, mas não consegui confirmar a gravação da linha na filial {branch['label']} "
-                f"(estado={state}; vermelho={active_score}; cinza={inactive_score})."
-            )
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            duplicate = self._find_duplicate_dialog(timeout=0.15)
+            if duplicate:
+                return "duplicate", duplicate
+            state, _, _, _ = self._checkmark_state(pyautogui)
+            if state == "inactive":
+                return "posted", None
+            if state == "uncertain":
+                time.sleep(0.25)
+                continue
+            time.sleep(0.25)
+
+        state, _, active_score, inactive_score = self._checkmark_state(pyautogui)
+        if state == "active":
+            # O Auditor ainda mantém a linha pendente. O fechamento será feito
+            # com confirmação automática de Sim, em vez de interromper o lote.
+            return "pending", None
+        raise RuntimeError(
+            f"Não consegui identificar o estado da gravação na filial {branch['label']} "
+            f"(estado={state}; vermelho={active_score}; cinza={inactive_score})."
+        )
 
     @staticmethod
     def _visible_windows():
@@ -585,7 +670,7 @@ class RequisitanteApp(tk.Tk):
             else:
                 raise RuntimeError(f"O Auditor exibiu uma confirmação inesperada: {self._dialog_text(save_dialog)[:300]}")
 
-    def _close_and_save_branch(self, pyautogui, branch):
+    def _close_and_save_branch(self, pyautogui, branch, row_posted=True):
         # Fechar o formulário dispara a validação do código e, se válido, o diálogo para salvar.
         self._click(pyautogui, 1610, 62)
         duplicate = self._wait_dialog("Verificação de dados", timeout=0.2)
@@ -601,19 +686,41 @@ class RequisitanteApp(tk.Tk):
         if dialog is None:
             raise RuntimeError(f"O Auditor não apresentou a confirmação de gravação da filial {branch['label']}.")
         if self._is_save_confirmation(dialog):
-            # O V já gravou a linha. Esta pergunta é sobre as alterações gerais da tabela.
-            if not self._click_dialog_button(dialog, "Não p/ todos", pyautogui):
-                raise RuntimeError("Localizei a confirmação do Auditor, mas não consegui clicar em Não p/ todos.")
+            if row_posted:
+                # O V já postou a linha; esta confirmação se refere ao fechamento da tabela.
+                if not self._click_dialog_button(dialog, "Não p/ todos", pyautogui):
+                    raise RuntimeError("Localizei a confirmação do Auditor, mas não consegui clicar em Não p/ todos.")
+            else:
+                # Se o V continuou ativo, a linha ainda não foi postada. Salva
+                # automaticamente na confirmação geral antes de seguir.
+                saved = self._click_dialog_button(dialog, "Sim p/ todos", pyautogui)
+                if not saved:
+                    saved = self._click_dialog_button(dialog, "Sim", pyautogui)
+                if not saved:
+                    raise RuntimeError("A linha ficou pendente, mas não consegui confirmar Sim no Auditor.")
             if not self._wait_dialog_closed("Confirmação", timeout=30):
                 raise RuntimeError(f"O Auditor não encerrou a confirmação de gravação da filial {branch['label']}.")
-            # O Auditor redesenha a barra de ferramentas de forma variável; a
-            # imagem do V não é um critério confiável para interromper o lote.
             time.sleep(1.0)
-            return "confirmed"
+            return "confirmed" if row_posted else "saved"
 
         raise RuntimeError(f"A janela Confirmação não corresponde ao salvamento esperado: {self._dialog_text(dialog)[:300]}")
 
+    def _publish_progress(self, completed, total, branch_label, outcome):
+        self.progress_summary_var.set(f"{completed} de {total} filiais processadas.")
+        self.progress_var.set(completed)
+        self.current_branch_var.set(f"{branch_label} — {outcome}")
+        self.title(f"{APP_NAME} — {completed}/{total}")
+
+    def _queue_progress(self, completed, total, branch_label, outcome):
+        self.after(0, lambda: self._publish_progress(completed, total, branch_label, outcome))
+
     def _run_sequence(self, branches, code, section, checked):
+        saved_count = 0
+        duplicate_count = 0
+        completed = 0
+        current_branch = None
+        current_index = 0
+        started_at = time.monotonic()
         try:
             import pyautogui
             pyautogui.FAILSAFE = True
@@ -621,23 +728,59 @@ class RequisitanteApp(tk.Tk):
             if tuple(screen) != REFERENCE_SIZE:
                 raise RuntimeError(f"Resolução detectada: {screen.width}x{screen.height}. O fluxo foi mapeado para 1920x1080.")
             time.sleep(5)
-            for branch in branches:
+            for current_index, branch in enumerate(branches, start=1):
+                current_branch = branch
+                self._queue_progress(completed, len(branches), branch["label"], "em andamento")
                 self._open_branch(pyautogui, branch)
                 duplicate = self._fill_requisitante(pyautogui, code, section, checked)
                 if duplicate:
                     self._discard_duplicate(pyautogui, duplicate)
                     self._add_history(branch, code, section, "requisitante já cadastrado; filial ignorada")
+                    duplicate_count += 1
+                    completed += 1
+                    self._queue_progress(completed, len(branches), branch["label"], "duplicidade ignorada")
                     continue
-                self._confirm_requisitante_row(pyautogui, branch)
-                result = self._close_and_save_branch(pyautogui, branch)
+
+                row_state, duplicate = self._confirm_requisitante_row(pyautogui, branch)
+                if duplicate:
+                    self._discard_duplicate(pyautogui, duplicate)
+                    self._add_history(branch, code, section, "requisitante já cadastrado ao confirmar; filial ignorada")
+                    duplicate_count += 1
+                    completed += 1
+                    self._queue_progress(completed, len(branches), branch["label"], "duplicidade ignorada")
+                    continue
+
+                result = self._close_and_save_branch(pyautogui, branch, row_posted=(row_state == "posted"))
                 if result == "duplicate":
                     self._add_history(branch, code, section, "requisitante já cadastrado; filial ignorada")
+                    duplicate_count += 1
+                    completed += 1
+                    self._queue_progress(completed, len(branches), branch["label"], "duplicidade ignorada")
                     continue
-                self._add_history(branch, code, section, "linha confirmada pelo V; selecionado Não p/ todos; sequência continuada")
-            self.after(0, self._finished)
+
+                saved_count += 1
+                if row_state == "posted":
+                    history_status = "linha confirmada pelo V; sequência continuada"
+                    progress_status = "gravada pelo V"
+                else:
+                    history_status = "linha pendente salva automaticamente na confirmação do Auditor"
+                    progress_status = "gravada automaticamente pelo Auditor"
+                self._add_history(branch, code, section, history_status)
+                completed += 1
+                self._queue_progress(completed, len(branches), branch["label"], progress_status)
+
+            summary = {
+                "saved": saved_count,
+                "duplicates": duplicate_count,
+                "total": len(branches),
+                "duration": time.monotonic() - started_at,
+            }
+            self.after(0, lambda value=summary: self._finished(value))
         except Exception as exc:
-            error = str(exc)
-            self.after(0, lambda error=error: self._failed(error))
+            branch_label = current_branch["label"] if current_branch else "preparação do lote"
+            error = f"Filial {current_index}/{len(branches)} — {branch_label}: {exc}"
+            snapshot = {"completed": completed, "total": len(branches), "branch": branch_label}
+            self.after(0, lambda message=error, state=snapshot: self._failed(message, state))
 
     def _add_history(self, branch, code, section, status):
         DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -652,41 +795,111 @@ class RequisitanteApp(tk.Tk):
     def _stopped(self, text):
         self.deiconify()
         self.lift()
-        self.start_button.configure(state="normal")
+        self._set_form_enabled(True)
+        self.title(APP_NAME)
         self.status_var.set(text + ". Confira o Auditor antes de reiniciar.")
 
-    def _finished(self):
+    def _finished(self, summary):
         self.deiconify()
         self.lift()
-        self.start_button.configure(state="normal")
-        self.status_var.set("Processamento das filiais selecionadas concluído.")
-        messagebox.showinfo("Finalizado", "O bot percorreu o intervalo, salvou os cadastros válidos e ignorou as filiais com duplicidade.", parent=self)
+        self._set_form_enabled(True)
+        self.title(APP_NAME)
+        self.status_var.set("Lote concluído. Confira o resumo e o histórico.")
+        duration = int(summary["duration"])
+        elapsed = f"{duration // 60} min {duration % 60} s" if duration >= 60 else f"{duration} s"
+        messagebox.showinfo(
+            "Lote concluído",
+            f"Filiais processadas: {summary['total']}\n"
+            f"Cadastros gravados: {summary['saved']}\n"
+            f"Duplicidades ignoradas: {summary['duplicates']}\n"
+            f"Tempo decorrido: {elapsed}",
+            parent=self,
+        )
 
-    def _failed(self, error):
+    def _failed(self, error, progress=None):
         self.deiconify()
         self.lift()
-        self.start_button.configure(state="normal")
+        self._set_form_enabled(True)
+        self.title(APP_NAME)
+        if progress:
+            self.progress_summary_var.set(f"{progress['completed']} de {progress['total']} filiais processadas antes da interrupção.")
+            self.current_branch_var.set(f"Interrompido na filial: {progress['branch']}")
         self.status_var.set("Fluxo interrompido. Verifique o Auditor antes de continuar.")
-        messagebox.showerror("Fluxo interrompido", f"{error}\n\nConfira a tela do Auditor. A filial atual pode ter ficado parcialmente preenchida.", parent=self)
+        messagebox.showerror(
+            "Fluxo interrompido",
+            f"{error}\n\nConfira a tela do Auditor antes de reiniciar. A filial indicada pode estar parcialmente preenchida.",
+            parent=self,
+        )
 
     @staticmethod
     def _read_history():
         try:
-            return json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
+            history = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
+            return [item for item in history if isinstance(item, dict)] if isinstance(history, list) else []
         except (OSError, json.JSONDecodeError):
             return []
 
     def show_history(self):
         win = tk.Toplevel(self)
         win.title("Histórico de cadastros")
-        win.geometry("720x380")
-        tree = ttk.Treeview(win, columns=("data", "filial", "requisitante", "secao", "status"), show="headings")
-        for col, title, width in (("data", "Data/hora", 150), ("filial", "Filial", 190), ("requisitante", "Requisitante", 115), ("secao", "Seção", 80), ("status", "Resultado", 180)):
+        win.geometry("1120x520")
+        win.minsize(760, 360)
+        records = self._read_history()
+        duplicate_count = sum(
+            any(marker in str(item.get("status", "")).casefold() for marker in ("duplic", "já cadastrado", "ja cadastrado", "filial ignorada"))
+            for item in records
+        )
+        ttk.Label(
+            win,
+            text=f"{len(records)} registro(s) • {len(records) - duplicate_count} gravado(s) • {duplicate_count} duplicidade(s) ignorada(s)",
+            font=("Segoe UI", 10, "bold"),
+        ).pack(anchor="w", padx=14, pady=(14, 8))
+        grid = ttk.Frame(win)
+        grid.pack(fill="both", expand=True, padx=14, pady=(0, 10))
+        columns = ("data", "filial", "requisitante", "secao", "status")
+        tree = ttk.Treeview(grid, columns=columns, show="headings", height=16)
+        for col, title, width in (("data", "Data/hora", 185), ("filial", "Filial", 205), ("requisitante", "Requisitante", 130), ("secao", "Seção", 100), ("status", "Resultado", 460)):
             tree.heading(col, text=title)
-            tree.column(col, width=width, anchor="w")
-        tree.pack(fill="both", expand=True, padx=12, pady=12)
-        for item in reversed(self._read_history()):
+            tree.column(col, width=width, anchor="w", stretch=(col == "status"))
+        vertical = ttk.Scrollbar(grid, orient="vertical", command=tree.yview)
+        horizontal = ttk.Scrollbar(grid, orient="horizontal", command=tree.xview)
+        tree.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+        tree.grid(row=0, column=0, sticky="nsew")
+        vertical.grid(row=0, column=1, sticky="ns")
+        horizontal.grid(row=1, column=0, sticky="ew")
+        grid.rowconfigure(0, weight=1)
+        grid.columnconfigure(0, weight=1)
+        for item in reversed(records):
             tree.insert("", "end", values=(item.get("data_hora"), item.get("filial"), item.get("requisitante"), item.get("secao"), item.get("status")))
+
+        actions = ttk.Frame(win)
+        actions.pack(fill="x", padx=14, pady=(0, 14))
+
+        def export_history():
+            if not records:
+                messagebox.showinfo("Histórico vazio", "Ainda não há registros para exportar.", parent=win)
+                return
+            destination = filedialog.asksaveasfilename(
+                parent=win,
+                title="Exportar histórico",
+                defaultextension=".csv",
+                initialfile=f"historico_requisitantes_{datetime.now():%Y%m%d_%H%M%S}.csv",
+                filetypes=(("Planilha CSV", "*.csv"),),
+            )
+            if not destination:
+                return
+            try:
+                with open(destination, "w", newline="", encoding="utf-8-sig") as output:
+                    writer = csv.DictWriter(output, fieldnames=("data_hora", "filial", "requisitante", "secao", "status"), delimiter=";", extrasaction="ignore")
+                    writer.writeheader()
+                    writer.writerows(records)
+            except OSError as exc:
+                messagebox.showerror("Falha ao exportar", f"Não foi possível criar o CSV:\n{exc}", parent=win)
+                return
+            messagebox.showinfo("Exportação concluída", f"Histórico exportado para:\n{destination}", parent=win)
+
+        ttk.Button(actions, text="Exportar CSV", command=export_history).pack(side="left")
+        ttk.Button(actions, text="Fechar", command=win.destroy).pack(side="right")
 
     @staticmethod
     def _version_key(value):
@@ -761,9 +974,13 @@ class RequisitanteApp(tk.Tk):
         if messagebox.askyesno("Atualizar aplicativo", f"Baixar e instalar a versão {release['version']} agora? O aplicativo será fechado e reaberto ao terminar.", parent=self):
             self.update_button.configure(state="disabled")
             self.update_status_var.set("Baixando a atualização…")
-            threading.Thread(target=self._download_and_install_update, args=(asset["browser_download_url"],), daemon=True).start()
+            threading.Thread(
+                target=self._download_and_install_update,
+                args=(asset["browser_download_url"], asset.get("size")),
+                daemon=True,
+            ).start()
 
-    def _download_and_install_update(self, download_url):
+    def _download_and_install_update(self, download_url, expected_size=None):
         try:
             DATA_DIR.mkdir(parents=True, exist_ok=True)
             downloaded = DATA_DIR / "AutomacaoRequisitanteAuditor_nova.exe"
@@ -774,14 +991,38 @@ class RequisitanteApp(tk.Tk):
                     if not block:
                         break
                     output.write(block)
-            if downloaded.stat().st_size < 1024 * 1024:
-                raise RuntimeError("O arquivo baixado parece incompleto.")
+            actual_size = downloaded.stat().st_size
+            if actual_size < 1024 * 1024:
+                raise RuntimeError(f"O executável baixado está incompleto ({actual_size:,} bytes).")
+            if expected_size and actual_size != int(expected_size):
+                raise RuntimeError(
+                    f"O tamanho baixado ({actual_size:,} bytes) difere do arquivo publicado "
+                    f"({int(expected_size):,} bytes). Tente novamente com a rede estável."
+                )
             script = Path(tempfile.gettempdir()) / "atualizar_automacao_requisitante.ps1"
             script.write_text(
                 "param([int]$TargetProcessId, [string]$AppPath, [string]$NewPath)\n"
-                "while (Get-Process -Id $TargetProcessId -ErrorAction SilentlyContinue) { Start-Sleep -Milliseconds 500 }\n"
-                "try { Copy-Item -LiteralPath $NewPath -Destination $AppPath -Force; Start-Process -FilePath $AppPath; Remove-Item -LiteralPath $NewPath -Force; Remove-Item -LiteralPath $PSCommandPath -Force }\n"
-                "catch { Add-Type -AssemblyName PresentationFramework; [System.Windows.MessageBox]::Show($_.Exception.Message, 'Falha ao atualizar'); exit 1 }\n",
+                "$ErrorActionPreference = 'Stop'\n"
+                "try {\n"
+                "  $deadline = (Get-Date).AddSeconds(45)\n"
+                "  while (Get-Process -Id $TargetProcessId -ErrorAction SilentlyContinue) {\n"
+                "    if ((Get-Date) -gt $deadline) { throw 'O aplicativo atual nao encerrou no tempo esperado.' }\n"
+                "    Start-Sleep -Milliseconds 500\n"
+                "  }\n"
+                "  $lastError = $null\n"
+                "  for ($attempt = 1; $attempt -le 10; $attempt++) {\n"
+                "    try {\n"
+                "      Copy-Item -LiteralPath $NewPath -Destination $AppPath -Force\n"
+                "      if ((Get-Item -LiteralPath $NewPath).Length -ne (Get-Item -LiteralPath $AppPath).Length) { throw 'A verificacao do executavel substituido falhou.' }\n"
+                "      $lastError = $null\n"
+                "      break\n"
+                "    } catch { $lastError = $_.Exception.Message; Start-Sleep -Seconds 1 }\n"
+                "  }\n"
+                "  if ($lastError) { throw $lastError }\n"
+                "  Start-Process -FilePath $AppPath\n"
+                "  Remove-Item -LiteralPath $NewPath -Force -ErrorAction SilentlyContinue\n"
+                "  Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\n"
+                "} catch { Add-Type -AssemblyName PresentationFramework; [System.Windows.MessageBox]::Show($_.Exception.Message, 'Falha ao atualizar'); exit 1 }\n",
                 encoding="utf-8",
             )
             subprocess.Popen([
