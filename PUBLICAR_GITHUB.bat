@@ -12,8 +12,12 @@ if errorlevel 1 (
   exit /b 1
 )
 
-if not exist ".git" git init
-if errorlevel 1 goto :erro
+if not exist ".git" (
+  echo Esta pasta veio de um ZIP e nao possui o historico do GitHub.
+  echo Clone o repositorio e aplique as alteracoes no clone antes de publicar.
+  pause
+  exit /b 1
+)
 
 git remote get-url origin >nul 2>nul
 if errorlevel 1 (
@@ -28,6 +32,13 @@ if errorlevel 1 (
     exit /b 1
   )
 )
+
+git fetch origin
+if errorlevel 1 goto :erro
+git merge-base HEAD origin/main >nul 2>nul
+if errorlevel 1 goto :historico_independente
+git merge-base --is-ancestor origin/main HEAD >nul 2>nul
+if errorlevel 1 goto :remoto_mais_novo
 
 git config user.name >nul 2>nul
 if errorlevel 1 (
@@ -76,6 +87,20 @@ echo Tag v%VERSAO% enviada. O GitHub Actions vai gerar o executavel e a publicac
 :fim
 pause
 exit /b 0
+
+:historico_independente
+echo.
+echo O historico local nao possui um ancestral em comum com origin/main.
+echo Use um clone limpo do repositorio e copie nele as alteracoes deste ZIP.
+pause
+exit /b 1
+
+:remoto_mais_novo
+echo.
+echo A main do GitHub possui commits que ainda nao estao no clone local.
+echo Atualize o clone com git pull --rebase origin main e reaplique suas alteracoes.
+pause
+exit /b 1
 
 :erro
 echo.

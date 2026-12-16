@@ -13,13 +13,14 @@ import subprocess
 import tempfile
 import urllib.request
 import webbrowser
+import unicodedata
 from ctypes import wintypes
 from datetime import datetime
 from pathlib import Path
 import tkinter as tk
 from tkinter import messagebox, ttk
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.2"
 APP_NAME = f"Automação de Requisitante — Auditor v{APP_VERSION}"
 GITHUB_REPO = "JoseLuiz095/Automacao-Requisitante"
 GITHUB_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -311,16 +312,23 @@ class RequisitanteApp(tk.Tk):
 
     def _confirm_requisitante_row(self, pyautogui, branch):
         # O V vermelho da barra do Auditor confirma a linha recém-incluída.
-        match = self._locate_template(pyautogui, "check_ativo.png", region=(0, 970, 260, 55), timeout=6, threshold=0.70)
+        region = (0, 970, 260, 55)
+        # Os ícones ativo e inativo têm o mesmo formato; a cor é o que diferencia
+        # o V vermelho habilitado do V cinza desabilitado.
+        match = self._locate_template(
+            pyautogui, "check_ativo.png", region=region, timeout=6,
+            threshold=0.76, color=True,
+        )
         if not match:
             raise RuntimeError(f"Não localizei o V ativo para gravar o requisitante na filial {branch['label']}.")
         x, y, width, height, _ = match
         pyautogui.click(x + width // 2, y + height // 2)
         deadline = time.monotonic() + 8
         inactive_polls = 0
-        region = (0, 970, 260, 55)
         while time.monotonic() < deadline:
-            active_again = self._template_match(pyautogui, "check_ativo.png", region, threshold=0.70)
+            active_again = self._template_match(
+                pyautogui, "check_ativo.png", region, threshold=0.76, color=True
+            )
             if active_again is None:
                 inactive_polls += 1
                 if inactive_polls >= 3:
@@ -420,10 +428,10 @@ class RequisitanteApp(tk.Tk):
         return (left + location[0], top + location[1], template.shape[1], template.shape[0], score)
 
     @classmethod
-    def _locate_template(cls, pyautogui, template_name, region, timeout=4, threshold=0.76):
+    def _locate_template(cls, pyautogui, template_name, region, timeout=4, threshold=0.76, color=False):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            match = cls._template_match(pyautogui, template_name, region, threshold)
+            match = cls._template_match(pyautogui, template_name, region, threshold, color=color)
             if match:
                 return match
             time.sleep(0.25)
@@ -517,18 +525,45 @@ class RequisitanteApp(tk.Tk):
         return False
 
     def _find_duplicate_dialog(self, timeout=0.5):
-        dialog = self._wait_dialog("Verificação de dados", timeout=timeout)
-        if dialog is None:
-            return None
-        text = self._dialog_text(dialog).casefold()
-        if "já está cadastrado" in text or "já cadastrado" in text:
-            return dialog
-        raise RuntimeError(f"O Auditor exibiu uma validação não reconhecida: {self._dialog_text(dialog)[:300]}")
+        validation = self._wait_dialog("Verificação de dados", timeout=min(timeout, 0.2))
+        if validation is not None:
+            if self._is_duplicate_requisitante_message(self._dialog_text(validation)):
+                return validation
+            raise RuntimeError(f"O Auditor exibiu uma validação não reconhecida: {self._dialog_text(validation)[:300]}")
+        return self._wait_duplicate_message_dialog(timeout=max(0, timeout - 0.2))
+
+    @staticmethod
+    def _is_duplicate_requisitante_message(text):
+        normalized = unicodedata.normalize("NFKD", text.casefold())
+        normalized = "".join(char for char in normalized if not unicodedata.combining(char))
+        normalized = " ".join(normalized.split())
+        duplicate_phrases = (
+            "ja esta cadastrado",
+            "ja cadastrado",
+            "ja tem outro registro",
+            "ja existe outro registro",
+            "ja possui outro registro",
+            "ja existe um registro",
+            "registro ja existe",
+            "registro ja cadastrado",
+        )
+        return any(phrase in normalized for phrase in duplicate_phrases)
+
+    @classmethod
+    def _wait_duplicate_message_dialog(cls, timeout=0.5):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            for dialog in cls._visible_windows():
+                if cls._is_duplicate_requisitante_message(cls._dialog_text(dialog)):
+                    return dialog
+            time.sleep(0.2)
+        return None
 
     def _discard_duplicate(self, pyautogui, dialog):
+        dialog_title = dialog[1] or "Verificação de dados"
         if not self._click_dialog_button(dialog, "OK", pyautogui):
             raise RuntimeError("O Auditor informou que o requisitante já existe, mas o botão OK não foi localizado.")
-        if not self._wait_dialog_closed("Verificação de dados", timeout=10):
+        if not self._wait_dialog_closed(dialog_title, timeout=10):
             raise RuntimeError("A mensagem de duplicidade não fechou após o OK.")
         # Fecha a tentativa duplicada e descarta qualquer alteração pendente nessa filial.
         self._click(pyautogui, 1610, 62)
@@ -546,10 +581,11 @@ class RequisitanteApp(tk.Tk):
     def _close_and_save_branch(self, pyautogui, branch):
         # Fechar o formulário dispara a validação do código e, se válido, o diálogo para salvar.
         self._click(pyautogui, 1610, 62)
-        duplicate = self._wait_dialog("Verificação de dados", timeout=1.5)
+        duplicate = self._wait_dialog("Verificação de dados", timeout=0.2)
+        if duplicate is None:
+            duplicate = self._wait_duplicate_message_dialog(timeout=1.3)
         if duplicate is not None:
-            contents = self._dialog_text(duplicate).casefold()
-            if "já está cadastrado" in contents or "já cadastrado" in contents:
+            if self._is_duplicate_requisitante_message(self._dialog_text(duplicate)):
                 self._discard_duplicate(pyautogui, duplicate)
                 return "duplicate"
             raise RuntimeError(f"O Auditor exibiu uma validação não reconhecida: {self._dialog_text(duplicate)[:300]}")
