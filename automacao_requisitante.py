@@ -20,7 +20,7 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import messagebox, ttk
 
-APP_VERSION = "1.0.2"
+APP_VERSION = "1.0.3"
 APP_NAME = f"Automação de Requisitante — Auditor v{APP_VERSION}"
 GITHUB_REPO = "JoseLuiz095/Automacao-Requisitante"
 GITHUB_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -160,8 +160,8 @@ class RequisitanteApp(tk.Tk):
         flow.pack(fill="x")
         ttk.Label(flow, text="Como o bot vai executar", style="Section.TLabel").pack(anchor="w", pady=(0, 5))
         ttk.Label(flow, text=(
-            "Sistemas → Produtos → Diversos → seleciona cada filial → aba Requisitante → preenche os dados.\n"
-            "Você revisa cada filial. O bot trata a confirmação do Auditor; códigos já cadastrados são ignorados e o fluxo continua."
+            "Sistemas → Produtos → Diversos → seleciona cada filial → aba Requisitante → preenche e salva os dados.\n"
+            "Depois de iniciar, o bot salva e segue para a próxima filial automaticamente. Cadastros duplicados são ignorados; alertas não reconhecidos interrompem o lote para revisão."
         ), style="Card.TLabel", wraplength=770).pack(anchor="w")
 
         buttons = ttk.Frame(outer)
@@ -223,10 +223,10 @@ class RequisitanteApp(tk.Tk):
         branch_names = "\n".join(f"• {item['label']}" for item in branches)
         summary = (f"Filiais ({len(branches)}):\n{branch_names}\n\nCódigo do requisitante: {code}\n"
                    f"Seção: {section or '(em branco)'}\nSituação: Ativo\nCheckbox: {'marcado' if self.check_var.get() else 'desmarcado'}\n\n"
-                   "O mesmo cadastro será repetido em cada filial. O Auditor ficará aguardando sua revisão e confirmação em cada etapa. Iniciar?")
+                   "Depois de iniciar, o bot preencherá e salvará cada filial automaticamente. Cadastros duplicados serão ignorados; alertas não reconhecidos interromperão o lote. Iniciar?")
         if not messagebox.askokcancel("Confirme os dados", summary, parent=self):
             return
-        if not messagebox.askokcancel("Prepare o Auditor", "Deixe o Auditor na tela principal, sem menus abertos.\n\nDurante a execução, não use o mouse nem o teclado até o bot pausar para revisão.", parent=self):
+        if not messagebox.askokcancel("Prepare o Auditor", "Deixe o Auditor na tela principal, sem menus abertos.\n\nDurante a execução automática, não use o mouse nem o teclado até o processamento terminar ou pausar por uma situação não reconhecida.", parent=self):
             return
         self.start_button.configure(state="disabled")
         self.status_var.set("Aguardando 5 segundos para iniciar...")
@@ -312,31 +312,24 @@ class RequisitanteApp(tk.Tk):
 
     def _confirm_requisitante_row(self, pyautogui, branch):
         # O V vermelho da barra do Auditor confirma a linha recém-incluída.
-        region = (0, 970, 260, 55)
-        # Os ícones ativo e inativo têm o mesmo formato; a cor é o que diferencia
-        # o V vermelho habilitado do V cinza desabilitado.
-        match = self._locate_template(
-            pyautogui, "check_ativo.png", region=region, timeout=6,
-            threshold=0.76, color=True,
-        )
-        if not match:
-            raise RuntimeError(f"Não localizei o V ativo para gravar o requisitante na filial {branch['label']}.")
+        deadline = time.monotonic() + 6
+        state, match, active_score, inactive_score = self._checkmark_state(pyautogui)
+        while state != "active" and time.monotonic() < deadline:
+            time.sleep(0.25)
+            state, match, active_score, inactive_score = self._checkmark_state(pyautogui)
+        if state != "active" or not match:
+            raise RuntimeError(
+                f"Não consegui confirmar que o V está habilitado na filial {branch['label']} "
+                f"(estado={state}; vermelho={active_score}; cinza={inactive_score})."
+            )
         x, y, width, height, _ = match
         pyautogui.click(x + width // 2, y + height // 2)
-        deadline = time.monotonic() + 8
-        inactive_polls = 0
-        while time.monotonic() < deadline:
-            active_again = self._template_match(
-                pyautogui, "check_ativo.png", region, threshold=0.76, color=True
+        if not self._wait_checkmark_inactive(pyautogui, timeout=8):
+            state, _, active_score, inactive_score = self._checkmark_state(pyautogui)
+            raise RuntimeError(
+                f"Cliquei no V, mas não consegui confirmar a gravação da linha na filial {branch['label']} "
+                f"(estado={state}; vermelho={active_score}; cinza={inactive_score})."
             )
-            if active_again is None:
-                inactive_polls += 1
-                if inactive_polls >= 3:
-                    return
-            else:
-                inactive_polls = 0
-            time.sleep(0.35)
-        raise RuntimeError(f"Cliquei no V, mas ele continuou ativo na filial {branch['label']}. Não vou fechar o formulário para evitar perder a linha.")
 
     @staticmethod
     def _visible_windows():
@@ -511,11 +504,9 @@ class RequisitanteApp(tk.Tk):
     def _wait_checkmark_inactive(cls, pyautogui, timeout=25):
         deadline = time.monotonic() + timeout
         stable = 0
-        region = (0, 970, 260, 55)
         while time.monotonic() < deadline:
-            inactive = cls._template_match(pyautogui, "check_inativo.png", region, threshold=0.76, color=True)
-            active = cls._template_match(pyautogui, "check_ativo.png", region, threshold=0.76, color=True)
-            if inactive and not active:
+            state, _, _, _ = cls._checkmark_state(pyautogui)
+            if state == "inactive":
                 stable += 1
                 if stable >= 3:
                     return True
@@ -523,6 +514,22 @@ class RequisitanteApp(tk.Tk):
                 stable = 0
             time.sleep(0.4)
         return False
+
+    @classmethod
+    def _checkmark_state(cls, pyautogui):
+        """Classifica o V comparando os ícones vermelho e cinza na mesma barra."""
+        region = (0, 970, 260, 55)
+        active = cls._template_match(pyautogui, "check_ativo.png", region, threshold=0.68, color=True)
+        inactive = cls._template_match(pyautogui, "check_inativo.png", region, threshold=0.68, color=True)
+        active_score = active[4] if active else None
+        inactive_score = inactive[4] if inactive else None
+        margin = 0.04
+
+        if active and (not inactive or active[4] >= inactive[4] + margin):
+            return "active", active, active_score, inactive_score
+        if inactive and (not active or inactive[4] >= active[4] + margin):
+            return "inactive", inactive, active_score, inactive_score
+        return "uncertain", None, active_score, inactive_score
 
     def _find_duplicate_dialog(self, timeout=0.5):
         validation = self._wait_dialog("Verificação de dados", timeout=min(timeout, 0.2))
@@ -621,13 +628,6 @@ class RequisitanteApp(tk.Tk):
                     self._discard_duplicate(pyautogui, duplicate)
                     self._add_history(branch, code, section, "requisitante já cadastrado; filial ignorada")
                     continue
-                review = {"approved": False}
-                review_event = threading.Event()
-                self.after(0, lambda b=branch, d=review, e=review_event: self._review_branch(b, code, section, checked, d, e))
-                review_event.wait()
-                if not review["approved"]:
-                    self.after(0, lambda b=branch: self._stopped(f"Revisão cancelada na filial {b['label']}"))
-                    return
                 self._confirm_requisitante_row(pyautogui, branch)
                 result = self._close_and_save_branch(pyautogui, branch)
                 if result == "duplicate":
@@ -638,19 +638,6 @@ class RequisitanteApp(tk.Tk):
         except Exception as exc:
             error = str(exc)
             self.after(0, lambda error=error: self._failed(error))
-
-    def _review_branch(self, branch, code, section, checked, decision, event):
-        self.deiconify()
-        self.lift()
-        self.status_var.set(f"Revise o cadastro na filial {branch['label']}.")
-        details = (f"Filial: {branch['label']}\nCódigo: {code}\nSeção: {section or '(em branco)'}\n"
-                   "Situação: Ativo\nAlmoxarifados/origem/destino/operações: em branco\n"
-                   f"Checkbox: {'marcado' if checked else 'desmarcado'}\n\n"
-                   "Confira o formulário do Auditor (Alt+Tab se necessário). Ao aprovar, o bot clica no V para gravar a linha, fecha o formulário e escolhe Não p/ todos no diálogo seguinte.")
-        decision["approved"] = messagebox.askyesno("Revisar antes de gravar", details, parent=self)
-        if decision["approved"]:
-            self.iconify()
-        event.set()
 
     def _add_history(self, branch, code, section, status):
         DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -673,7 +660,7 @@ class RequisitanteApp(tk.Tk):
         self.lift()
         self.start_button.configure(state="normal")
         self.status_var.set("Processamento das filiais selecionadas concluído.")
-        messagebox.showinfo("Finalizado", "O bot percorreu o intervalo e você confirmou a gravação em cada filial. Confira no Auditor.", parent=self)
+        messagebox.showinfo("Finalizado", "O bot percorreu o intervalo, salvou os cadastros válidos e ignorou as filiais com duplicidade.", parent=self)
 
     def _failed(self, error):
         self.deiconify()

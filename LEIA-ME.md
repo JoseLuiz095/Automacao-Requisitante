@@ -14,12 +14,12 @@ O instalador copia o aplicativo para `%LOCALAPPDATA%\Programs\AutomacaoRequisita
 
 ### Gerando e instalando localmente
 
-No Windows com Python 3.12 instalado, execute `GERAR_EXE.bat`. Depois execute `INSTALAR.bat`. O executável será criado em `dist` e instalado na pasta local do usuário.
+No Windows com Python 3.12 instalado, execute `GERAR_EXE.bat`. Depois execute `INSTALAR.bat`. O executável será criado em `dist` e instalado na pasta local do usuário. Se não houver executável, o instalador informa que é necessário gerar ou baixar um pacote de release primeiro.
 
 ## Publicar uma versão
 
 1. Faça as alterações em um clone do repositório (`git clone https://github.com/JoseLuiz095/Automacao-Requisitante.git`). Uma pasta extraída de ZIP não possui o histórico necessário para publicar.
-2. Incremente `APP_VERSION` em `automacao_requisitante.py` (por exemplo, de `1.0.2` para `1.0.3`).
+2. Incremente `APP_VERSION` em `automacao_requisitante.py` (por exemplo, de `1.0.3` para `1.0.4`).
 3. Execute `PUBLICAR_GITHUB.bat` e informe a mensagem do commit e a versão da publicação. O GitHub Actions compila o `.exe` e cria uma publicação com o executável e um ZIP instalável.
 
 Na primeira execução, o Git pode solicitar autenticação. O repositório está configurado no BAT como `https://github.com/JoseLuiz095/Automacao-Requisitante.git`.
@@ -32,15 +32,15 @@ O app consulta a publicação mais recente na abertura e a cada 10 minutos. Quan
 
 1. Abre **Sistemas → Produtos → Diversos** e seleciona cada filial do intervalo inclusivo.
 2. Abre a aba **Requisitante**. Se a pesquisa inicial informar que não há registros, fecha a mensagem e continua.
-3. Clica no **+**, preenche os campos e pausa para revisão.
-4. Depois da aprovação, localiza e clica no **V** vermelho. A automação diferencia o V vermelho habilitado do V cinza desabilitado pela cor e só prossegue quando o V deixa de aparecer ativo.
-5. Fecha o formulário e escolhe **Não p/ todos** na pergunta sobre alterações da tabela. O V já confirmou a linha; então a automação avança para a próxima filial.
+3. Clica no **+**, preenche os campos e confirma a linha automaticamente pelo **V** vermelho.
+4. Diferencia o V vermelho habilitado do V cinza desabilitado comparando os dois ícones em cores.
+5. Fecha o formulário, trata a confirmação conhecida do Auditor e abre a próxima filial sem solicitar aprovação individual.
 
-Se o código já estiver cadastrado — seja ao preencher o código ou ao salvar a linha — a inclusão daquela filial é descartada e a automação segue para a próxima filial. O mapeamento visual foi feito para resolução de 1920 × 1080. Não use mouse ou teclado durante os trechos automatizados.
+Se o código já estiver cadastrado — seja ao preencher o código ou ao salvar a linha — a inclusão daquela filial é descartada e a automação segue para a próxima filial. Validações ou janelas não reconhecidas interrompem o lote e exibem o motivo para evitar avançar com dados incertos. O mapeamento visual foi feito para resolução de 1920 × 1080. Não use mouse ou teclado durante os trechos automatizados.
 
-## Correções da versão 1.0.2
+## Correções da versão 1.0.3
 
-A detecção do botão **V** passou a considerar a cor. Isso evita que o ícone cinza, após uma gravação correta, seja confundido com o ícone vermelho ainda ativo. A validação de duplicidade também reconhece mensagens indicando que já existe outro registro e permite continuar o lote na filial seguinte. O script de publicação verifica se a pasta tem histórico compatível com a `main` remota antes de tentar enviar.
+A automação não solicita revisão individual antes de salvar cada filial. A detecção do botão **V** compara os ícones vermelho e cinza para validar o estado após o clique. A validação de duplicidade reconhece mensagens indicando que já existe outro registro e permite continuar o lote na filial seguinte. Alertas desconhecidos continuam interrompendo o lote e mostram o motivo. O script de publicação verifica se a pasta tem histórico compatível com a `main` remota antes de tentar enviar. Os scripts de geração e instalação mostram o resultado e mantêm a janela aberta para leitura.
 
 ## Requisitos de publicação
 
