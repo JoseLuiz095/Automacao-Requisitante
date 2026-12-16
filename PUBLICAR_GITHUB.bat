@@ -68,7 +68,7 @@ if errorlevel 1 goto :erro
 
 echo.
 echo Codigo enviado para %REPO_NAME%.
-echo Para criar uma publicacao instalavel, informe a versao APP_VERSION do codigo (ex.: 1.0.3).
+echo Para criar uma publicacao instalavel, informe a versao APP_VERSION do codigo (ex.: 1.0.4).
 set /p "VERSAO=Versao para tag/release (ENTER para nao criar release agora): "
 if not defined VERSAO goto :fim
 
