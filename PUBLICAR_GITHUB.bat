@@ -64,13 +64,18 @@ if errorlevel 1 (
 )
 
 echo.
-echo Para criar uma publicacao instalavel, informe a versao APP_VERSION do codigo (ex.: 1.0.5).
+echo Para criar uma publicacao instalavel, informe a versao APP_VERSION do codigo (ex.: 1.0.6).
 set "VERSAO="
 set /p "VERSAO=Versao para tag/release (ENTER para nao criar release agora): "
 if not defined VERSAO goto :enviar_main
 if /i "!VERSAO:~0,1!"=="v" set "VERSAO=!VERSAO:~1!"
 echo(!VERSAO!| findstr /r "^[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*$" >nul
 if errorlevel 1 goto :versao_invalida
+
+set "CODIGO_VERSAO="
+for /f "tokens=2 delims== " %%V in ('findstr /b /c:"APP_VERSION =" automacao_requisitante.py') do set "CODIGO_VERSAO=%%~V"
+if not defined CODIGO_VERSAO goto :versao_divergente
+if /i not "!VERSAO!"=="!CODIGO_VERSAO!" goto :versao_divergente
 
 git rev-parse "refs/tags/v!VERSAO!" >nul 2>nul
 if not errorlevel 1 (
@@ -123,7 +128,13 @@ pause
 exit /b 1
 
 :versao_invalida
-echo Informe a versao no formato 1.0.5, somente com numeros e pontos.
+echo Informe a versao no formato 1.0.6, somente com numeros e pontos.
+pause
+exit /b 1
+
+:versao_divergente
+echo A versao informada nao corresponde ao APP_VERSION de automacao_requisitante.py.
+echo Corrija a versao antes de publicar para nao criar um release com codigo antigo.
 pause
 exit /b 1
 

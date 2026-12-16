@@ -21,7 +21,7 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-APP_VERSION = "1.0.5"
+APP_VERSION = "1.0.6"
 APP_NAME = f"Automação de Requisitante — Auditor v{APP_VERSION}"
 GITHUB_REPO = "JoseLuiz095/Automacao-Requisitante"
 GITHUB_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
