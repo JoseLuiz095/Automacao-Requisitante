@@ -64,7 +64,7 @@ if errorlevel 1 (
 )
 
 echo.
-echo Para criar uma publicacao instalavel, informe a versao APP_VERSION do codigo (ex.: 1.0.7).
+echo Para criar uma publicacao instalavel, informe a versao APP_VERSION do codigo (ex.: 1.0.8).
 set "VERSAO="
 set /p "VERSAO=Versao para tag/release (ENTER para nao criar release agora): "
 if not defined VERSAO goto :enviar_main
@@ -128,7 +128,7 @@ pause
 exit /b 1
 
 :versao_invalida
-echo Informe a versao no formato 1.0.7, somente com numeros e pontos.
+echo Informe a versao no formato 1.0.8, somente com numeros e pontos.
 pause
 exit /b 1
 

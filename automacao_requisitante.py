@@ -21,7 +21,7 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-APP_VERSION = "1.0.7"
+APP_VERSION = "1.0.8"
 APP_NAME = f"Automação de Requisitante — Auditor v{APP_VERSION}"
 GITHUB_REPO = "JoseLuiz095/Automacao-Requisitante"
 GITHUB_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -33,7 +33,6 @@ DATA_DIR = Path.home() / "AppData" / "Local" / "AutomacaoRequisitanteAuditor"
 HISTORY_FILE = DATA_DIR / "historico.json"
 REFERENCE_SIZE = (1920, 1080)
 CLICK_SETTLE = 0.45
-BRANCH_LOAD_SETTLE = 4.0
 
 # Ordem transcrita do print enviado. O intervalo selecionado é inclusivo.
 BRANCHES = [
@@ -81,6 +80,17 @@ BRANCHES = [
 ]
 BRANCH_LABELS = [f"{code} - {name}" for code, name in BRANCHES]
 BRANCH_CODES = [code for code, _ in BRANCHES]
+
+
+class BranchIssue(RuntimeError):
+    def __init__(self, message, duplicate=False, dialog=None):
+        super().__init__(message)
+        self.duplicate = duplicate
+        self.dialog = dialog
+
+
+class UnsafeAuditorState(RuntimeError):
+    pass
 
 
 class RequisitanteApp(tk.Tk):
@@ -154,7 +164,7 @@ class RequisitanteApp(tk.Tk):
         header.pack(fill="x", pady=(0, 12))
         header.columnconfigure(0, weight=1)
         ttk.Label(header, text="Cadastro de requisitante", style="HeaderTitle.TLabel").grid(row=0, column=0, sticky="w")
-        ttk.Label(header, text=f"Auditor • automação assistida • versão {APP_VERSION}", style="HeaderSubtitle.TLabel").grid(row=1, column=0, sticky="w", pady=(3, 0))
+        ttk.Label(header, text=f"Auditor • automação em lote • versão {APP_VERSION}", style="HeaderSubtitle.TLabel").grid(row=1, column=0, sticky="w", pady=(3, 0))
         ttk.Label(header, text=f"v{APP_VERSION}", style="Version.TLabel").grid(row=0, column=1, rowspan=2, sticky="e", padx=(12, 0))
 
         branch_card = ttk.Frame(outer, style="Card.TFrame", padding=17)
@@ -201,7 +211,7 @@ class RequisitanteApp(tk.Tk):
         ttk.Label(flow, text="Como o bot vai executar", style="Section.TLabel").pack(anchor="w", pady=(0, 5))
         ttk.Label(flow, text=(
             "Sistemas → Produtos → Diversos → seleciona cada filial → aba Requisitante → preenche e salva os dados.\n"
-            "O lote salva e segue automaticamente. Duplicidades são registradas e ignoradas; alertas desconhecidos interrompem o fluxo para revisão."
+            "O lote salva e segue automaticamente. Se houver uma validação, fecha a tentativa com Não e avança. O histórico identifica filiais gravadas, já cadastradas e com pendências."
         ), style="Card.TLabel", wraplength=840).pack(anchor="w")
 
         progress_card = ttk.Frame(outer, style="Card.TFrame", padding=15)
@@ -286,7 +296,7 @@ class RequisitanteApp(tk.Tk):
             f"Intervalo: {branches[0]['label']} até {branches[-1]['label']} ({len(branches)} filial(is))\n"
             f"Requisitante: {code}\nSeção: {section or '(em branco)'}\n"
             f"Situação: Ativo\nCheckbox: {'marcado' if self.check_var.get() else 'desmarcado'}\n\n"
-            "O bot salvará cada filial e seguirá automaticamente; duplicidades serão ignoradas.\n"
+            "O bot salvará cada filial e seguirá automaticamente; alertas serão tratados e registrados no histórico.\n"
             "Antes de iniciar, deixe o Auditor na tela principal e não use mouse/teclado durante o lote.\n\n"
             "Confirme somente o início do lote:"
         )
@@ -303,173 +313,199 @@ class RequisitanteApp(tk.Tk):
         threading.Thread(target=self._run_sequence, args=(branches, code, section, self.check_var.get()), daemon=True).start()
 
     @staticmethod
-    def _click(pyautogui, x, y):
-        pyautogui.click(x, y)
-        time.sleep(CLICK_SETTLE)
+    def _normalize(text):
+        return " ".join("".join(c for c in unicodedata.normalize("NFKD", text.casefold()) if not unicodedata.combining(c)).replace("&", "").split())
 
-    def _dismiss_empty_search(self, pyautogui):
-        dialog = self._wait_dialog("Informação", timeout=1.5)
-        if dialog is None:
-            return False
-        # Nesta janela o texto é desenhado pelo Auditor e pode não aparecer
-        # na enumeração dos controles filhos; o título e o botão OK são legíveis.
-        if not any(caption.replace("&", "").strip().casefold() == "ok" for _, caption, _ in dialog[3]):
-            raise RuntimeError("O Auditor abriu uma janela Informação sem um botão OK reconhecível.")
-        if not self._click_dialog_button(dialog, "OK", pyautogui):
-            raise RuntimeError("O Auditor informou que a pesquisa não encontrou registros, mas não localizei o OK.")
-        if not self._wait_dialog_closed("Informação", timeout=10):
-            raise RuntimeError("A mensagem de pesquisa sem registros não fechou após o OK.")
-        time.sleep(0.5)
-        return True
+    def _bind_auditor(self):
+        if sys.platform != "win32":
+            raise UnsafeAuditorState("A automação do Auditor requer Windows.")
+        api = ctypes.WinDLL("user32", use_last_error=True)
+        self._user32 = api
+        self._enum_callback = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        for name, args, result in (
+            ("EnumWindows", [self._enum_callback, wintypes.LPARAM], wintypes.BOOL),
+            ("EnumChildWindows", [wintypes.HWND, self._enum_callback, wintypes.LPARAM], wintypes.BOOL),
+            ("GetWindowTextW", [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int], ctypes.c_int),
+            ("GetClassNameW", [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int], ctypes.c_int),
+            ("IsWindow", [wintypes.HWND], wintypes.BOOL),
+            ("IsWindowVisible", [wintypes.HWND], wintypes.BOOL),
+            ("IsWindowEnabled", [wintypes.HWND], wintypes.BOOL),
+            ("GetWindowThreadProcessId", [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)], wintypes.DWORD),
+            ("GetForegroundWindow", [], wintypes.HWND),
+            ("GetAncestor", [wintypes.HWND, wintypes.UINT], wintypes.HWND),
+            ("GetParent", [wintypes.HWND], wintypes.HWND),
+            ("GetWindow", [wintypes.HWND, wintypes.UINT], wintypes.HWND),
+            ("IsChild", [wintypes.HWND, wintypes.HWND], wintypes.BOOL),
+            ("WindowFromPoint", [wintypes.POINT], wintypes.HWND),
+            ("SetForegroundWindow", [wintypes.HWND], wintypes.BOOL),
+            ("PostMessageW", [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM], wintypes.BOOL),
+            ("SendMessageTimeoutW", [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM, wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_size_t)], wintypes.LPARAM),
+        ):
+            function = getattr(api, name)
+            function.argtypes, function.restype = args, result
+        roots = [hwnd for hwnd in self._enum_windows() if self._normalize(self._window_title(hwnd)) == "sistema auditor"]
+        if len(roots) != 1:
+            raise UnsafeAuditorState("Deixe exatamente uma janela principal do Sistema Auditor aberta.")
+        self._auditor_hwnd = roots[0]
+        self._auditor_pid = self._window_pid(roots[0])
+        if self._window_pid(api.GetForegroundWindow()) != self._auditor_pid:
+            api.SetForegroundWindow(self._auditor_hwnd)
+            time.sleep(0.4)
+        self._require_auditor()
+        if self._auditor_dialogs():
+            raise UnsafeAuditorState("Já existe uma mensagem aberta no Auditor. Feche-a antes de iniciar o lote.")
 
-    def _open_branch(self, pyautogui, branch):
-        if not self._click_template(pyautogui, "menu_sistemas.png", region=(0, 0, 180, 50), timeout=5):
-            raise RuntimeError("Não localizei visualmente o menu Sistemas do Auditor.")
-        if not self._click_template(pyautogui, "menu_produtos.png", region=(0, 35, 220, 280), timeout=4):
-            raise RuntimeError("Não localizei visualmente Produtos no menu Sistemas.")
-        if not self._click_template(pyautogui, "menu_diversos.png", region=(150, 370, 330, 150), timeout=4):
-            raise RuntimeError("Não localizei visualmente Diversos no submenu Produtos.")
-        if not self._wait_dialog("Configuração de abertura", timeout=25):
-            raise RuntimeError("O diálogo de seleção da filial não apareceu após abrir Produtos → Diversos.")
-        dialog = self._wait_dialog("Configuração de abertura", timeout=1)
-        dialog_region = self._window_rect(dialog[0])
-        select_label = self._locate_template(pyautogui, "config_seleciona.png", region=dialog_region, timeout=5)
-        if not select_label:
-            raise RuntimeError("Não localizei visualmente o campo de seleção da filial.")
-        pyautogui.click(select_label[0] + 200, select_label[1] + 9)
-        time.sleep(CLICK_SETTLE)
-        pyautogui.hotkey("ctrl", "a")
-        pyautogui.write(branch["code"], interval=0.15)
-        pyautogui.press("enter")
-        time.sleep(0.5)
-        if not self._click_dialog_button(dialog, "OK", pyautogui):
-            raise RuntimeError("Não localizei o botão OK da configuração de abertura da filial.")
-        if not self._wait_dialog_closed("Configuração de abertura", timeout=15):
-            raise RuntimeError(f"A tela de abertura da filial {branch['label']} não terminou de carregar.")
-        time.sleep(BRANCH_LOAD_SETTLE)
-
-    def _fill_requisitante(self, pyautogui, code, section, checked):
-        if not self._click_template(pyautogui, "tab_requisitante.png", region=(0, 35, 1800, 160), timeout=5):
-            raise RuntimeError("Não localizei visualmente a aba Requisitante na tela do Auditor.")
-        self._dismiss_empty_search(pyautogui)
-        if not self._click_template(pyautogui, "btn_incluir.png", region=(0, 900, 500, 150), timeout=5):
-            raise RuntimeError("Não localizei visualmente o botão + para incluir o requisitante.")
-        label = self._locate_template(pyautogui, "label_requisitante.png", region=(0, 35, 1700, 650), timeout=6)
-        if not label:
-            raise RuntimeError("Não localizei visualmente o campo Requisitante no formulário do Auditor.")
-        label_x, label_y = label[0], label[1]
-        pyautogui.click(label_x + 135, label_y + 10)  # código, relativo ao rótulo localizado
-        time.sleep(CLICK_SETTLE)
-        pyautogui.hotkey("ctrl", "a")
-        pyautogui.write(code, interval=0.06)
-        duplicate = self._find_duplicate_dialog(timeout=1.5)
-        if duplicate:
-            return duplicate
-        time.sleep(0.8)  # aguarda a validação e o carregamento do nome
-        if section:
-            pyautogui.click(label_x + 140, label_y + 34)
-            time.sleep(CLICK_SETTLE)
-            pyautogui.write(section, interval=0.06)
-        pyautogui.click(label_x + 132, label_y + 55)  # situação
-        time.sleep(CLICK_SETTLE)
-        pyautogui.write("Ativo", interval=0.12)
-        pyautogui.press("enter")
-        if not checked:
-            pyautogui.click(label_x + 10, label_y + 79)
-            time.sleep(CLICK_SETTLE)
-        return self._find_duplicate_dialog(timeout=1.0)
-
-    def _confirm_requisitante_row(self, pyautogui, branch):
-        # O V vermelho da barra do Auditor confirma a linha recém-incluída.
-        deadline = time.monotonic() + 6
-        state, match, active_score, inactive_score = self._checkmark_state(pyautogui)
-        while state != "active" and time.monotonic() < deadline:
-            time.sleep(0.25)
-            state, match, active_score, inactive_score = self._checkmark_state(pyautogui)
-        if state != "active" or not match:
-            raise RuntimeError(
-                f"Não consegui confirmar que o V está habilitado na filial {branch['label']} "
-                f"(estado={state}; vermelho={active_score}; cinza={inactive_score})."
-            )
-        x, y, width, height, _ = match
-        pyautogui.click(x + width // 2, y + height // 2)
-        deadline = time.monotonic() + 8
-        while time.monotonic() < deadline:
-            duplicate = self._find_duplicate_dialog(timeout=0.15)
-            if duplicate:
-                return "duplicate", duplicate
-            state, _, _, _ = self._checkmark_state(pyautogui)
-            if state == "inactive":
-                return "posted", None
-            if state == "uncertain":
-                time.sleep(0.25)
-                continue
-            time.sleep(0.25)
-
-        state, _, active_score, inactive_score = self._checkmark_state(pyautogui)
-        if state == "active":
-            # O Auditor ainda mantém a linha pendente. O fechamento será feito
-            # com confirmação automática de Sim, em vez de interromper o lote.
-            return "pending", None
-        raise RuntimeError(
-            f"Não consegui identificar o estado da gravação na filial {branch['label']} "
-            f"(estado={state}; vermelho={active_score}; cinza={inactive_score})."
-        )
-
-    @staticmethod
-    def _visible_windows():
-        """Enumera janelas Win32 sem pywinauto/pywin32 (evita falha de win32ui)."""
-        if __import__("sys").platform != "win32":
-            raise RuntimeError("A detecção de janelas do Auditor só funciona no Windows.")
-        user32 = ctypes.WinDLL("user32", use_last_error=True)
-        enum_windows = user32.EnumWindows
-        enum_callback = getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-        enum_windows.argtypes = [enum_callback, wintypes.LPARAM]
-        enum_windows.restype = wintypes.BOOL
-        get_text = user32.GetWindowTextW
-        get_text.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
-        get_text.restype = ctypes.c_int
-        get_class = user32.GetClassNameW
-        get_class.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
-        get_class.restype = ctypes.c_int
-        is_visible = user32.IsWindowVisible
-        is_visible.argtypes = [wintypes.HWND]
-        is_visible.restype = wintypes.BOOL
-        enum_children = user32.EnumChildWindows
-        enum_children.argtypes = [wintypes.HWND, enum_callback, wintypes.LPARAM]
-        enum_children.restype = wintypes.BOOL
-        results = []
-
-        def read_text(hwnd):
-            buf = ctypes.create_unicode_buffer(512)
-            get_text(hwnd, buf, len(buf))
-            return buf.value.strip()
-
-        def read_class(hwnd):
-            buf = ctypes.create_unicode_buffer(128)
-            get_class(hwnd, buf, len(buf))
-            return buf.value.strip()
-
-        def top_callback(hwnd, _):
-            if not is_visible(hwnd):
-                return True
-            title, class_name = read_text(hwnd), read_class(hwnd)
-            children = []
-            def child_callback(child, __):
-                caption = read_text(child)
-                if caption:
-                    children.append((child, caption, read_class(child)))
-                return True
-            enum_children(hwnd, enum_callback(child_callback), 0)
-            results.append((hwnd, title, class_name, children))
+    def _enum_windows(self, parent=None):
+        windows = []
+        def collect(hwnd, _):
+            if self._user32.IsWindowVisible(hwnd):
+                windows.append(hwnd)
             return True
+        callback = self._enum_callback(collect)
+        if parent is None:
+            self._user32.EnumWindows(callback, 0)
+        else:
+            self._user32.EnumChildWindows(parent, callback, 0)
+        return windows
 
-        enum_windows(enum_callback(top_callback), 0)
-        return results
+    def _window_pid(self, hwnd):
+        pid = wintypes.DWORD()
+        if hwnd:
+            self._user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        return pid.value
 
-    @staticmethod
-    def _dialog_text(dialog):
-        return " ".join([dialog[1]] + [caption for _, caption, _ in dialog[3]]).strip()
+    def _window_title(self, hwnd):
+        buffer = ctypes.create_unicode_buffer(1024)
+        self._user32.GetWindowTextW(hwnd, buffer, len(buffer))
+        return buffer.value.strip()
+
+    def _window_class(self, hwnd):
+        buffer = ctypes.create_unicode_buffer(128)
+        self._user32.GetClassNameW(hwnd, buffer, len(buffer))
+        return buffer.value
+
+    def _require_auditor(self):
+        if not self._user32.IsWindow(self._auditor_hwnd) or self._window_pid(self._auditor_hwnd) != self._auditor_pid:
+            raise UnsafeAuditorState("O Sistema Auditor foi fechado ou reiniciado durante o lote.")
+        if self._window_pid(self._user32.GetForegroundWindow()) != self._auditor_pid:
+            raise UnsafeAuditorState("O Auditor perdeu o foco. A automação foi interrompida para evitar cliques em outro aplicativo.")
+
+    def _is_diversos(self, hwnd):
+        return self._normalize(self._window_title(hwnd)).startswith("diversos (estoque)")
+
+    def _diversos_forms(self):
+        windows = self._enum_windows(self._auditor_hwnd) + self._enum_windows()
+        return {h for h in windows if self._window_pid(h) == self._auditor_pid and self._is_diversos(h)}
+
+    def _refresh_branch_form(self):
+        visible_forms = self._diversos_forms()
+        if not self._branch_baseline.issubset(visible_forms):
+            raise UnsafeAuditorState("Uma janela Diversos anterior ao lote deixou de estar disponível.")
+        forms = visible_forms - self._branch_baseline
+        if len(forms) > 1 or (self._branch_form and forms and self._branch_form not in forms):
+            raise UnsafeAuditorState("Mais de um formulário novo foi identificado; não é seguro continuar.")
+        if forms:
+            self._branch_form = next(iter(forms))
+        return bool(forms)
+
+    def _form_active(self):
+        if not self._refresh_branch_form():
+            raise BranchIssue("O formulário da filial não está mais aberto.")
+        hwnd = self._branch_form
+        parent = self._user32.GetParent(hwnd)
+        if parent and self._window_class(parent).casefold() == "mdiclient":
+            active = ctypes.c_size_t()
+            # WM_MDIGETACTIVE: identifica a janela filha realmente ativa, sem clicar nas demais.
+            if not self._user32.SendMessageTimeoutW(parent, 0x0229, 0, 0, 2, 1200, ctypes.byref(active)):
+                raise UnsafeAuditorState("O formulário do Auditor não respondeu à consulta da janela ativa.")
+            if active.value != hwnd:
+                raise UnsafeAuditorState("Outra janela do Auditor ficou ativa durante o cadastro.")
+        elif not self._point_in_window(hwnd, *self._form_title_point()):
+            raise UnsafeAuditorState("O formulário da filial está encoberto por outra janela.")
+        return hwnd
+
+    def _form_title_point(self):
+        x, y, w, h = self._window_rect(self._branch_form)
+        return x + min(150, w // 2), y + 15
+
+    def _point_in_window(self, hwnd, x, y):
+        hit = self._user32.WindowFromPoint(wintypes.POINT(int(x), int(y)))
+        return bool(hit and (hit == hwnd or self._user32.IsChild(hwnd, hit)))
+
+    def _auditor_dialogs(self):
+        dialogs = []
+        foreground = self._user32.GetForegroundWindow()
+        foreground_root = self._user32.GetAncestor(foreground, 2) if foreground else None
+        for hwnd in self._enum_windows():
+            if hwnd == self._auditor_hwnd or self._window_pid(hwnd) != self._auditor_pid or self._is_diversos(hwnd):
+                continue
+            title = self._window_title(hwnd)
+            kind = self._window_class(hwnd)
+            if kind.casefold() in ("#32768", "combolbox", "tooltips_class32"):
+                continue
+            normalized = self._normalize(title)
+            owner = self._user32.GetWindow(hwnd, 4)  # GW_OWNER
+            if not (kind.casefold() == "#32770" or "dialog" in kind.casefold() or "message" in kind.casefold()
+                    or hwnd == foreground_root or (owner and title)
+                    or any(word in normalized for word in ("verificacao", "confirmacao", "informacao", "aviso", "atencao", "erro", "alerta", "configuracao de abertura"))):
+                continue
+            children = [(child, self._window_title(child), self._window_class(child)) for child in self._enum_windows(hwnd)]
+            dialogs.append((hwnd, title, kind, [(h, t, c) for h, t, c in children if t]))
+        dialogs.sort(key=lambda dialog: dialog[0] != foreground_root)
+        return dialogs
+
+    def _dialog_text(self, dialog):
+        return " | ".join([dialog[1]] + [caption for _, caption, _ in dialog[3]])[:400]
+
+    def _is_config_dialog(self, dialog):
+        return "configuracao de abertura" in self._normalize(dialog[1])
+
+    def _is_save_confirmation(self, dialog, pyautogui=None):
+        if "confirmacao" not in self._normalize(dialog[1]):
+            return False
+        captions = {self._normalize(caption) for _, caption, _ in dialog[3]}
+        # O texto central pode ser desenhado e não estar disponível pela API Win32.
+        text = self._normalize(self._dialog_text(dialog))
+        if "tabela de" in text and "tabela de requisitante" not in text:
+            return False
+        if ("sim" in captions and "nao" in captions and ("cancela" in captions or "cancelar" in captions)
+                and any(value.startswith("sim p/") for value in captions)
+                and any(value.startswith("nao p/") for value in captions)):
+            return True
+        if pyautogui is not None:
+            return bool(self._template_match(pyautogui, "msg_salvar_requisitante.png", self._window_rect(dialog[0]), threshold=0.86))
+        return False
+
+    def _is_duplicate(self, pyautogui, dialog):
+        text = self._normalize(self._dialog_text(dialog))
+        if any(phrase in text for phrase in ("ja esta cadastrado", "ja cadastrado", "ja tem outro registro",
+                "ja existe outro registro", "ja possui outro registro", "ja existe um registro", "registro ja existe")):
+            return True
+        # A mensagem do vídeo contém somente título/OK na API; o texto visível é um segundo sinal.
+        if "verificacao de dados" in self._normalize(dialog[1]):
+            try:
+                return bool(self._template_match(pyautogui, "msg_duplicidade.png", self._window_rect(dialog[0]), threshold=0.83))
+            except (OSError, ValueError):
+                return False
+        return False
+
+    def _dialog_issue(self, pyautogui, dialog):
+        duplicate = self._is_duplicate(pyautogui, dialog)
+        description = "Requisitante já cadastrado" if duplicate else self._dialog_text(dialog)
+        return BranchIssue(description, duplicate=duplicate, dialog=dialog)
+
+    def _guard(self, pyautogui, seconds=0, allowed=None, form=False):
+        deadline = time.monotonic() + seconds
+        while True:
+            self._require_auditor()
+            for dialog in self._auditor_dialogs():
+                if dialog[0] != allowed:
+                    raise self._dialog_issue(pyautogui, dialog)
+            if form:
+                self._form_active()
+            if time.monotonic() >= deadline:
+                return
+            time.sleep(0.18)
 
     @staticmethod
     def _window_rect(hwnd):
@@ -479,231 +515,364 @@ class RequisitanteApp(tk.Tk):
         get_rect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
         get_rect.restype = wintypes.BOOL
         if not get_rect(hwnd, ctypes.byref(rect)):
-            raise OSError(ctypes.get_last_error(), "Não foi possível obter a posição da janela do Auditor.")
+            raise UnsafeAuditorState("Não foi possível localizar a janela do Auditor.")
         return rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top
 
     @staticmethod
     def _template_match(pyautogui, template_name, region, threshold=0.76, color=False):
         import cv2
         import numpy as np
-        template_path = ASSET_DIR / template_name
-        template = cv2.imread(str(template_path), cv2.IMREAD_COLOR if color else cv2.IMREAD_GRAYSCALE)
-        if template is None:
+        template = cv2.imread(str(ASSET_DIR / template_name), cv2.IMREAD_COLOR if color else cv2.IMREAD_GRAYSCALE)
+        if template is None or region[2] <= 0 or region[3] <= 0:
             return None
-        shot = pyautogui.screenshot(region=region)
-        screen = np.asarray(shot)
-        if color:
-            screen = cv2.cvtColor(screen, cv2.COLOR_RGB2BGR)
-        else:
-            screen = cv2.cvtColor(screen, cv2.COLOR_RGB2GRAY)
+        screen = np.asarray(pyautogui.screenshot(region=region))
+        screen = cv2.cvtColor(screen, cv2.COLOR_RGB2BGR if color else cv2.COLOR_RGB2GRAY)
         if screen.shape[0] < template.shape[0] or screen.shape[1] < template.shape[1]:
             return None
         result = cv2.matchTemplate(screen, template, cv2.TM_CCOEFF_NORMED)
         _, score, _, location = cv2.minMaxLoc(result)
         if score < threshold:
             return None
-        left, top, _, _ = region
-        return (left + location[0], top + location[1], template.shape[1], template.shape[0], score)
+        return region[0] + location[0], region[1] + location[1], template.shape[1], template.shape[0], score
 
-    @classmethod
-    def _locate_template(cls, pyautogui, template_name, region, timeout=4, threshold=0.76, color=False):
+    def _locate_template(self, pyautogui, template_name, region, timeout=4, allowed=None, form=False):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            match = cls._template_match(pyautogui, template_name, region, threshold, color=color)
+            self._guard(pyautogui, allowed=allowed, form=form)
+            match = self._template_match(pyautogui, template_name, region)
             if match:
                 return match
-            time.sleep(0.25)
+            time.sleep(0.2)
+        raise BranchIssue(f"Não localizei {template_name} na etapa {self._stage}.")
+
+    def _click_checked(self, pyautogui, x, y, *, allowed=None, form=False, target=None, settle=CLICK_SETTLE):
+        self._guard(pyautogui, allowed=allowed, form=form)
+        hit = self._user32.WindowFromPoint(wintypes.POINT(int(x), int(y)))
+        if self._window_pid(hit) != self._auditor_pid or (target and not self._point_in_window(target, x, y)):
+            raise UnsafeAuditorState("O ponto de clique não pertence à janela esperada do Auditor.")
+        pyautogui.click(x, y)
+        if settle:
+            self._guard(pyautogui, seconds=settle, allowed=allowed, form=form)
+
+    def _click_template(self, pyautogui, name, region, timeout=5, *, allowed=None, form=False, target=None, settle=CLICK_SETTLE):
+        x, y, w, h, _ = self._locate_template(pyautogui, name, region, timeout, allowed=allowed, form=form)
+        self._click_checked(pyautogui, x + w // 2, y + h // 2, allowed=allowed, form=form, target=target, settle=settle)
+
+    def _wait_expected_dialog(self, pyautogui, predicate, timeout):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self._require_auditor()
+            dialogs = self._auditor_dialogs()
+            if dialogs:
+                if predicate(dialogs[0]):
+                    return dialogs[0]
+                raise self._dialog_issue(pyautogui, dialogs[0])
+            time.sleep(0.2)
         return None
 
-    @classmethod
-    def _click_template(cls, pyautogui, template_name, region, timeout=4, threshold=0.76):
-        match = cls._locate_template(pyautogui, template_name, region, timeout, threshold)
-        if not match:
+    def _click_dialog_button(self, dialog, label, pyautogui):
+        self._require_auditor()
+        current = self._auditor_dialogs()
+        if not current or current[0][0] != dialog[0]:
             return False
-        x, y, width, height, _ = match
-        pyautogui.click(x + width // 2, y + height // 2)
-        time.sleep(CLICK_SETTLE)
-        return True
-
-    @staticmethod
-    def _is_save_confirmation(dialog):
-        # O Auditor desenha a pergunta na janela; o EnumChildWindows só lê os botões.
-        captions = {caption.replace("&", "").strip().casefold() for _, caption, _ in dialog[3]}
-        return (
-            "sim" in captions and "não" in captions and "cancela" in captions
-            and any(value.startswith("sim p/") for value in captions)
-            and any(value.startswith("não p/") for value in captions)
-        )
-
-    @staticmethod
-    def _wait_dialog(title_part=None, timeout=8):
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            try:
-                for hwnd, title_text, class_name, children in RequisitanteApp._visible_windows():
-                    title = title_text.casefold()
-                    lowered_class = class_name.casefold()
-                    if title_part is not None and title_part.casefold() in title:
-                        return (hwnd, title_text, class_name, children)
-                    if title_part is None and title and (lowered_class == "#32770" or "dialog" in lowered_class or "message" in lowered_class):
-                        return (hwnd, title_text, class_name, children)
-            except Exception:
-                pass
-            time.sleep(0.2)
-        return None
-
-    @staticmethod
-    def _wait_dialog_closed(title_part, timeout=10):
-        deadline = time.monotonic() + timeout
-        absent_polls = 0
-        while time.monotonic() < deadline:
-            if RequisitanteApp._wait_dialog(title_part, timeout=0.2) is None:
-                absent_polls += 1
-                if absent_polls >= 3:
+        dialog = current[0]
+        target = self._normalize(label)
+        for hwnd, caption, _ in dialog[3]:
+            if self._normalize(caption) == target and self._user32.IsWindowEnabled(hwnd):
+                left, top, width, height = self._window_rect(hwnd)
+                x, y = left + width // 2, top + height // 2
+                if self._point_in_window(dialog[0], x, y):
+                    pyautogui.click(x, y)
+                    time.sleep(0.25)
                     return True
-            else:
-                absent_polls = 0
+        # Alguns controles do Auditor são desenhados; reconhece botões por imagem somente em um diálogo identificado.
+        template = None
+        if target == "ok" and self._is_config_dialog(dialog):
+            template = "btn_config_ok.png"
+        elif target in ("sim", "nao") and self._is_save_confirmation(dialog, pyautogui):
+            template = "btn_sim.png" if target == "sim" else "btn_nao.png"
+        if template:
+            match = self._template_match(pyautogui, template, self._window_rect(dialog[0]), threshold=0.88)
+            if match:
+                x, y, w, h, _ = match
+                if self._point_in_window(dialog[0], x + w // 2, y + h // 2):
+                    pyautogui.click(x + w // 2, y + h // 2)
+                    time.sleep(0.25)
+                    return True
+        return False
+
+    def _wait_dialog_gone(self, pyautogui, dialog, timeout=8):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self._require_auditor()
+            if not self._user32.IsWindowVisible(dialog[0]):
+                return True
+            dialogs = self._auditor_dialogs()
+            if dialogs and dialogs[0][0] != dialog[0]:
+                return True  # outro aviso assumiu a frente; será tratado pelo fluxo
             time.sleep(0.2)
         return False
 
-    @staticmethod
-    def _click_dialog_button(dialog, label, pyautogui):
-        target = label.casefold()
-        for hwnd, caption, class_name in dialog[3]:
-            if caption.replace("&", "").strip().casefold() == target:
-                left, top, width, height = RequisitanteApp._window_rect(hwnd)
-                pyautogui.click(left + width // 2, top + height // 2)
-                time.sleep(CLICK_SETTLE)
-                return True
-        templates = {"sim": "btn_sim.png", "não": "btn_nao.png", "ok": "btn_config_ok.png"}
-        image_name = templates.get(target)
-        if image_name:
-            try:
-                region = RequisitanteApp._window_rect(dialog[0])
-                return RequisitanteApp._click_template(pyautogui, image_name, region, timeout=2)
-            except Exception:
-                return False
-        return False
+    def _open_branch(self, pyautogui, branch):
+        self._stage = "abertura da filial"
+        self._guard(pyautogui)
+        self._click_template(pyautogui, "menu_sistemas.png", (0, 0, 180, 50))
+        self._click_template(pyautogui, "menu_produtos.png", (0, 35, 220, 280))
+        self._click_template(pyautogui, "menu_diversos.png", (150, 370, 330, 150), settle=0)
+        dialog = self._wait_expected_dialog(pyautogui, self._is_config_dialog, 25)
+        if not dialog:
+            raise UnsafeAuditorState("A seleção de filial não apareceu; a abertura pode ainda estar em andamento.")
+        hwnd = dialog[0]
+        select_label = self._locate_template(pyautogui, "config_seleciona.png", self._window_rect(hwnd), timeout=5, allowed=hwnd)
+        self._click_checked(pyautogui, select_label[0] + 200, select_label[1] + 9, allowed=hwnd, target=hwnd)
+        pyautogui.hotkey("ctrl", "a")
+        self._guard(pyautogui, allowed=hwnd)
+        pyautogui.write(branch["code"], interval=0.15)
+        self._guard(pyautogui, allowed=hwnd)
+        pyautogui.press("enter")
+        self._guard(pyautogui, seconds=0.5, allowed=hwnd)
+        if self._user32.IsWindowVisible(hwnd) and not self._click_dialog_button(dialog, "OK", pyautogui):
+            raise BranchIssue("Não localizei o OK da seleção de filial.")
+        deadline = time.monotonic() + 25
+        while time.monotonic() < deadline:
+            self._guard(pyautogui, allowed=hwnd)
+            if not self._user32.IsWindowVisible(hwnd) and self._refresh_branch_form():
+                self._guard(pyautogui, seconds=1.2, form=True)
+                return
+            time.sleep(0.25)
+        raise UnsafeAuditorState("Não consegui identificar uma nova janela Diversos exclusivamente para a filial selecionada.")
 
-    @classmethod
-    def _wait_checkmark_inactive(cls, pyautogui, timeout=25):
-        deadline = time.monotonic() + timeout
+    def _fill_requisitante(self, pyautogui, code, section, checked):
+        self._stage = "abertura da aba Requisitante"
+        hwnd = self._form_active()
+        x, y, w, h = self._window_rect(hwnd)
+        self._click_template(pyautogui, "tab_requisitante.png", (x, y, w, min(h, 180)), form=True, target=hwnd, settle=0)
+        # Informação de pesquisa vazia permite iniciar a inclusão. Outras mensagens pulam a filial.
+        self._dismiss_empty_search(pyautogui)
+        self._stage = "inclusão do requisitante"
+        self._click_template(pyautogui, "btn_incluir.png", (0, 900, 500, 150), form=True)
+        # O rótulo pode estar em outra posição porque as janelas do Auditor são em cascata.
+        label = self._locate_template(pyautogui, "label_requisitante.png", (x, y, w, min(h, 650)), timeout=6, form=True)
+        lx, ly = label[0], label[1]
+        self._stage = "preenchimento do código"
+        self._click_checked(pyautogui, lx + 135, ly + 10, form=True, target=hwnd)
+        pyautogui.hotkey("ctrl", "a")
+        self._guard(pyautogui, form=True)
+        pyautogui.write(code, interval=0.06)
+        self._guard(pyautogui, seconds=0.8, form=True)
+        self._stage = "validação do código e seção"
+        if section:
+            self._click_checked(pyautogui, lx + 140, ly + 34, form=True, target=hwnd)
+            pyautogui.write(section, interval=0.06)
+            self._guard(pyautogui, seconds=0.5, form=True)
+        self._click_checked(pyautogui, lx + 132, ly + 55, form=True, target=hwnd)
+        pyautogui.write("Ativo", interval=0.12)
+        self._guard(pyautogui, form=True)
+        pyautogui.press("enter")
+        self._guard(pyautogui, seconds=1.0, form=True)
+        if not checked:
+            self._click_checked(pyautogui, lx + 10, ly + 79, form=True, target=hwnd)
+
+    def _dismiss_empty_search(self, pyautogui):
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            self._require_auditor()
+            dialogs = self._auditor_dialogs()
+            if dialogs:
+                dialog = dialogs[0]
+                text = self._normalize(self._dialog_text(dialog))
+                captions = {self._normalize(caption) for _, caption, _ in dialog[3]}
+                known_empty = any(phrase in text for phrase in ("nenhum registro", "sem registros", "nao encontrou registro", "nenhum dado"))
+                # Compatibilidade com a mensagem Informação de pesquisa vazia, que é desenhada pelo Auditor.
+                title_only = captions == {"ok"}
+                if self._normalize(dialog[1]) == "informacao" and (known_empty or title_only):
+                    if self._click_dialog_button(dialog, "OK", pyautogui) and self._wait_dialog_gone(pyautogui, dialog):
+                        self._guard(pyautogui, seconds=0.5, form=True)
+                        return
+                raise self._dialog_issue(pyautogui, dialog)
+            time.sleep(0.2)
+
+    def _checkmark_state(self, pyautogui):
+        region = (0, 970, 260, 55)
+        active = self._template_match(pyautogui, "check_ativo.png", region, threshold=0.68, color=True)
+        inactive = self._template_match(pyautogui, "check_inativo.png", region, threshold=0.68, color=True)
+        if active and (not inactive or active[4] >= inactive[4] + 0.04):
+            return "active", active
+        if inactive and (not active or inactive[4] >= active[4] + 0.04):
+            return "inactive", inactive
+        return "uncertain", None
+
+    def _confirm_requisitante_row(self, pyautogui):
+        self._stage = "confirmação da inclusão (V)"
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            self._guard(pyautogui, form=True)
+            state, match = self._checkmark_state(pyautogui)
+            if state == "active":
+                break
+            time.sleep(0.2)
+        else:
+            raise BranchIssue("O V de inclusão não ficou habilitado.")
+        x, y, w, h, _ = match
+        self._click_checked(pyautogui, x + w // 2, y + h // 2, form=True, settle=0)
+        self._commit_attempted = True
+        deadline = time.monotonic() + 10
         stable = 0
         while time.monotonic() < deadline:
-            state, _, _, _ = cls._checkmark_state(pyautogui)
-            if state == "inactive":
-                stable += 1
-                if stable >= 3:
-                    return True
-            else:
-                stable = 0
-            time.sleep(0.4)
-        return False
+            self._guard(pyautogui, form=True)
+            state, _ = self._checkmark_state(pyautogui)
+            stable = stable + 1 if state == "inactive" else 0
+            if stable >= 3:
+                return "posted"
+            time.sleep(0.3)
+        if state == "active":
+            return "pending"
+        raise BranchIssue("O estado do V não pôde ser identificado após o clique.")
 
-    @classmethod
-    def _checkmark_state(cls, pyautogui):
-        """Classifica o V comparando os ícones vermelho e cinza na mesma barra."""
-        region = (0, 970, 260, 55)
-        active = cls._template_match(pyautogui, "check_ativo.png", region, threshold=0.68, color=True)
-        inactive = cls._template_match(pyautogui, "check_inativo.png", region, threshold=0.68, color=True)
-        active_score = active[4] if active else None
-        inactive_score = inactive[4] if inactive else None
-        margin = 0.04
+    def _request_close_form(self):
+        self._require_auditor()
+        if not self._refresh_branch_form():
+            return
+        # WM_CLOSE é enviado ao HWND do formulário aberto pelo lote, nunca à posição fixa do X.
+        if not self._user32.PostMessageW(self._branch_form, 0x0010, 0, 0):
+            raise UnsafeAuditorState("Não foi possível solicitar o fechamento da janela da filial.")
 
-        if active and (not inactive or active[4] >= inactive[4] + margin):
-            return "active", active, active_score, inactive_score
-        if inactive and (not active or inactive[4] >= active[4] + margin):
-            return "inactive", inactive, active_score, inactive_score
-        return "uncertain", None, active_score, inactive_score
-
-    def _find_duplicate_dialog(self, timeout=0.5):
-        validation = self._wait_dialog("Verificação de dados", timeout=min(timeout, 0.2))
-        if validation is not None:
-            if self._is_duplicate_requisitante_message(self._dialog_text(validation)):
-                return validation
-            raise RuntimeError(f"O Auditor exibiu uma validação não reconhecida: {self._dialog_text(validation)[:300]}")
-        return self._wait_duplicate_message_dialog(timeout=max(0, timeout - 0.2))
-
-    @staticmethod
-    def _is_duplicate_requisitante_message(text):
-        normalized = unicodedata.normalize("NFKD", text.casefold())
-        normalized = "".join(char for char in normalized if not unicodedata.combining(char))
-        normalized = " ".join(normalized.split())
-        duplicate_phrases = (
-            "ja esta cadastrado",
-            "ja cadastrado",
-            "ja tem outro registro",
-            "ja existe outro registro",
-            "ja possui outro registro",
-            "ja existe um registro",
-            "registro ja existe",
-            "registro ja cadastrado",
-        )
-        return any(phrase in normalized for phrase in duplicate_phrases)
-
-    @classmethod
-    def _wait_duplicate_message_dialog(cls, timeout=0.5):
-        deadline = time.monotonic() + timeout
+    def _close_and_save_branch(self, pyautogui, row_state):
+        self._stage = "fechamento e gravação da filial"
+        self._guard(pyautogui, form=True)
+        self._request_close_form()
+        deadline = time.monotonic() + 30
+        closed_since = None
+        replied = set()
+        saved_by_dialog = False
         while time.monotonic() < deadline:
-            for dialog in cls._visible_windows():
-                if cls._is_duplicate_requisitante_message(cls._dialog_text(dialog)):
-                    return dialog
+            self._require_auditor()
+            dialogs = self._auditor_dialogs()
+            if dialogs:
+                closed_since = None
+                dialog = dialogs[0]
+                if not self._is_save_confirmation(dialog, pyautogui):
+                    raise self._dialog_issue(pyautogui, dialog)
+                if dialog[0] in replied:
+                    time.sleep(0.2)
+                    continue
+                # Linha já confirmada pelo V: não gravar de novo. Pendente válida: salvar apenas esta tabela.
+                label = "Não" if row_state == "posted" or saved_by_dialog else "Sim"
+                # Não autoriza salvamento de outra aba caso o texto seja legível.
+                readable = self._normalize(self._dialog_text(dialog))
+                if "tabela de" in readable and "tabela de requisitante" not in readable:
+                    raise BranchIssue("A confirmação se refere a outra tabela; salvamento recusado.", dialog=dialog)
+                if not self._click_dialog_button(dialog, label, pyautogui):
+                    raise BranchIssue(f"Não consegui responder {label} à confirmação de gravação.")
+                replied.add(dialog[0])
+                if label == "Sim":
+                    self._commit_attempted = True
+                    saved_by_dialog = True
+            elif not self._refresh_branch_form():
+                replied.clear()
+                closed_since = closed_since or time.monotonic()
+                if time.monotonic() - closed_since >= 1.5:
+                    # Ausência da confirmação é normal quando V já confirmou a inclusão.
+                    if row_state == "posted" or saved_by_dialog:
+                        return "gravado", "Linha confirmada pelo V" if row_state == "posted" else "Salvamento confirmado pelo Auditor"
+                    return "indeterminado", "Formulário fechado sem confirmar a gravação da linha pendente"
+            else:
+                replied.clear()
+                closed_since = None
             time.sleep(0.2)
-        return None
+        raise BranchIssue("O formulário não encerrou após o salvamento.")
 
-    def _discard_duplicate(self, pyautogui, dialog):
-        dialog_title = dialog[1] or "Verificação de dados"
-        if not self._click_dialog_button(dialog, "OK", pyautogui):
-            raise RuntimeError("O Auditor informou que o requisitante já existe, mas o botão OK não foi localizado.")
-        if not self._wait_dialog_closed(dialog_title, timeout=10):
-            raise RuntimeError("A mensagem de duplicidade não fechou após o OK.")
-        # Fecha a tentativa duplicada e descarta qualquer alteração pendente nessa filial.
-        self._click(pyautogui, 1610, 62)
-        save_dialog = self._wait_dialog("Confirmação", timeout=12)
-        if save_dialog:
-            if self._is_save_confirmation(save_dialog):
-                if not self._click_dialog_button(save_dialog, "Não", pyautogui):
-                    raise RuntimeError("Não foi possível descartar a inclusão duplicada no Auditor.")
-                if not self._wait_dialog_closed("Confirmação", timeout=20):
-                    raise RuntimeError("O Auditor não terminou de descartar a inclusão duplicada.")
-                time.sleep(1.0)
+    def _capture_alert(self, pyautogui, dialog):
+        try:
+            directory = DATA_DIR / "diagnosticos"
+            directory.mkdir(parents=True, exist_ok=True)
+            path = directory / f"aviso_{datetime.now():%Y%m%d_%H%M%S_%f}.png"
+            pyautogui.screenshot(region=self._window_rect(dialog[0])).save(path)
+            return str(path)
+        except (OSError, ValueError, UnsafeAuditorState):
+            return ""
+
+    def _recover_branch(self, pyautogui, issue):
+        """Fecha somente o formulário desta tentativa. Nenhum Sim é usado na recuperação."""
+        deadline = time.monotonic() + 40
+        closed_since = None
+        next_close = 0
+        actions = 0
+        close_attempts = 0
+        cancel_attempted = False
+        last_dialog_action = {}
+        duplicate = issue.duplicate
+        details = [str(issue)]
+        captured = set()
+        screenshot = ""
+        while time.monotonic() < deadline:
+            self._require_auditor()
+            pyautogui.failSafeCheck()
+            any_form = self._refresh_branch_form()
+            dialogs = self._auditor_dialogs()
+            if dialogs:
+                closed_since = None
+                dialog = dialogs[0]
+                hwnd = dialog[0]
+                now = time.monotonic()
+                if now - last_dialog_action.get(hwnd, -100) < 1.0:
+                    time.sleep(0.2)
+                    continue
+                if actions >= 12:
+                    break
+                duplicate = duplicate or self._is_duplicate(pyautogui, dialog)
+                description = self._dialog_text(dialog)
+                is_save = self._is_save_confirmation(dialog, pyautogui)
+                if not is_save and description not in details:
+                    details.append(description)
+                if not is_save and not duplicate and hwnd not in captured:
+                    captured.add(hwnd)
+                    screenshot = self._capture_alert(pyautogui, dialog) or screenshot
+                # Prioriza Não (apenas a tabela atual), Cancelar ou Fechar. OK reconhece avisos de um único botão.
+                captions = {self._normalize(caption) for _, caption, _ in dialog[3]}
+                candidates = ("Não", "No", "Cancela", "Cancelar", "Cancel", "Fechar", "Close")
+                if "ok" in captions and not (captions & {"sim", "yes", "nao", "no", "cancelar", "cancela", "cancel", "retry", "repetir"}):
+                    candidates += ("OK",)
+                clicked = any(self._click_dialog_button(dialog, label, pyautogui) for label in candidates)
+                if not clicked:
+                    # Sem um botão seguro reconhecido, solicita o fechamento pelo título da própria janela.
+                    if not self._user32.PostMessageW(hwnd, 0x0010, 0, 0):
+                        break
+                last_dialog_action[hwnd] = now
+                actions += 1
+                next_close = now + 0.8
+            elif any_form:
+                closed_since = None
+                if time.monotonic() >= next_close:
+                    if actions >= 12:
+                        break
+                    # Se o fechamento voltar a validar uma inclusão pendente, tenta o X vermelho
+                    # da barra ao lado do V (cancelar inclusão), uma única vez e só na janela atual.
+                    if close_attempts >= 1 and not cancel_attempted:
+                        cancel_attempted = True
+                        self._form_active()
+                        state, check = self._checkmark_state(pyautogui)
+                        cancel = self._template_match(pyautogui, "btn_cancelar_inclusao.png", (0, 970, 260, 55), threshold=0.88, color=True)
+                        if state == "active" and check and cancel and 12 <= cancel[0] - check[0] <= 45:
+                            x, y, w, h, _ = cancel
+                            self._click_checked(pyautogui, x + w // 2, y + h // 2, form=True, settle=0)
+                            actions += 1
+                            next_close = time.monotonic() + 1.5
+                            continue
+                    self._request_close_form()
+                    close_attempts += 1
+                    actions += 1
+                    next_close = time.monotonic() + 2
             else:
-                raise RuntimeError(f"O Auditor exibiu uma confirmação inesperada: {self._dialog_text(save_dialog)[:300]}")
-
-    def _close_and_save_branch(self, pyautogui, branch, row_posted=True):
-        # Fechar o formulário dispara a validação do código e, se válido, o diálogo para salvar.
-        self._click(pyautogui, 1610, 62)
-        duplicate = self._wait_dialog("Verificação de dados", timeout=0.2)
-        if duplicate is None:
-            duplicate = self._wait_duplicate_message_dialog(timeout=1.3)
-        if duplicate is not None:
-            if self._is_duplicate_requisitante_message(self._dialog_text(duplicate)):
-                self._discard_duplicate(pyautogui, duplicate)
-                return "duplicate"
-            raise RuntimeError(f"O Auditor exibiu uma validação não reconhecida: {self._dialog_text(duplicate)[:300]}")
-
-        dialog = self._wait_dialog("Confirmação", timeout=15)
-        if dialog is None:
-            raise RuntimeError(f"O Auditor não apresentou a confirmação de gravação da filial {branch['label']}.")
-        if self._is_save_confirmation(dialog):
-            if row_posted:
-                # O V já postou a linha; esta confirmação se refere ao fechamento da tabela.
-                if not self._click_dialog_button(dialog, "Não p/ todos", pyautogui):
-                    raise RuntimeError("Localizei a confirmação do Auditor, mas não consegui clicar em Não p/ todos.")
-            else:
-                # Se o V continuou ativo, a linha ainda não foi postada. Salva
-                # automaticamente na confirmação geral antes de seguir.
-                saved = self._click_dialog_button(dialog, "Sim p/ todos", pyautogui)
-                if not saved:
-                    saved = self._click_dialog_button(dialog, "Sim", pyautogui)
-                if not saved:
-                    raise RuntimeError("A linha ficou pendente, mas não consegui confirmar Sim no Auditor.")
-            if not self._wait_dialog_closed("Confirmação", timeout=30):
-                raise RuntimeError(f"O Auditor não encerrou a confirmação de gravação da filial {branch['label']}.")
-            time.sleep(1.0)
-            return "confirmed" if row_posted else "saved"
-
-        raise RuntimeError(f"A janela Confirmação não corresponde ao salvamento esperado: {self._dialog_text(dialog)[:300]}")
+                closed_since = closed_since or time.monotonic()
+                if time.monotonic() - closed_since >= 2:
+                    category = "duplicado" if duplicate else "indeterminado" if self._commit_attempted else "ignorado"
+                    detail = "; ".join(details)[:500]
+                    if screenshot:
+                        detail += f" | Imagem: {screenshot}"
+                    return category, detail
+            time.sleep(0.2)
+        raise UnsafeAuditorState("Não consegui fechar com segurança a tentativa desta filial: " + "; ".join(details)[:400])
 
     def _publish_progress(self, completed, total, branch_label, outcome):
         self.progress_summary_var.set(f"{completed} de {total} filiais processadas.")
@@ -715,8 +884,7 @@ class RequisitanteApp(tk.Tk):
         self.after(0, lambda: self._publish_progress(completed, total, branch_label, outcome))
 
     def _run_sequence(self, branches, code, section, checked):
-        saved_count = 0
-        duplicate_count = 0
+        counts = {"gravado": 0, "duplicado": 0, "ignorado": 0, "indeterminado": 0}
         completed = 0
         current_branch = None
         current_index = 0
@@ -726,71 +894,66 @@ class RequisitanteApp(tk.Tk):
             pyautogui.FAILSAFE = True
             screen = pyautogui.size()
             if tuple(screen) != REFERENCE_SIZE:
-                raise RuntimeError(f"Resolução detectada: {screen.width}x{screen.height}. O fluxo foi mapeado para 1920x1080.")
+                raise UnsafeAuditorState(f"Resolução detectada: {screen.width}x{screen.height}. O fluxo foi mapeado para 1920x1080.")
             time.sleep(5)
+            self._bind_auditor()
+            if self._checkmark_state(pyautogui)[0] == "active":
+                raise UnsafeAuditorState("O Auditor já tem uma inclusão/alteração em andamento. Finalize-a antes de iniciar.")
             for current_index, branch in enumerate(branches, start=1):
                 current_branch = branch
+                self._branch_baseline = self._diversos_forms()
+                self._branch_form = None
+                self._commit_attempted = False
+                self._stage = "início da filial"
                 self._queue_progress(completed, len(branches), branch["label"], "em andamento")
-                self._open_branch(pyautogui, branch)
-                duplicate = self._fill_requisitante(pyautogui, code, section, checked)
-                if duplicate:
-                    self._discard_duplicate(pyautogui, duplicate)
-                    self._add_history(branch, code, section, "requisitante já cadastrado; filial ignorada")
-                    duplicate_count += 1
-                    completed += 1
-                    self._queue_progress(completed, len(branches), branch["label"], "duplicidade ignorada")
-                    continue
-
-                row_state, duplicate = self._confirm_requisitante_row(pyautogui, branch)
-                if duplicate:
-                    self._discard_duplicate(pyautogui, duplicate)
-                    self._add_history(branch, code, section, "requisitante já cadastrado ao confirmar; filial ignorada")
-                    duplicate_count += 1
-                    completed += 1
-                    self._queue_progress(completed, len(branches), branch["label"], "duplicidade ignorada")
-                    continue
-
-                result = self._close_and_save_branch(pyautogui, branch, row_posted=(row_state == "posted"))
-                if result == "duplicate":
-                    self._add_history(branch, code, section, "requisitante já cadastrado; filial ignorada")
-                    duplicate_count += 1
-                    completed += 1
-                    self._queue_progress(completed, len(branches), branch["label"], "duplicidade ignorada")
-                    continue
-
-                saved_count += 1
-                if row_state == "posted":
-                    history_status = "linha confirmada pelo V; sequência continuada"
-                    progress_status = "gravada pelo V"
-                else:
-                    history_status = "linha pendente salva automaticamente na confirmação do Auditor"
-                    progress_status = "gravada automaticamente pelo Auditor"
-                self._add_history(branch, code, section, history_status)
+                try:
+                    # Um novo formulário é identificado do início ao fechamento de cada tentativa.
+                    self._open_branch(pyautogui, branch)
+                    self._fill_requisitante(pyautogui, code, section, checked)
+                    row_state = self._confirm_requisitante_row(pyautogui)
+                    category, detail = self._close_and_save_branch(pyautogui, row_state)
+                except BranchIssue as issue:
+                    if self._stage == "abertura da filial" and not issue.dialog and not self._auditor_dialogs() and not self._refresh_branch_form():
+                        raise UnsafeAuditorState(f"Não consegui concluir a abertura: {issue}") from issue
+                    stage = self._stage
+                    self._queue_progress(completed, len(branches), branch["label"], "encerrando tentativa e avançando")
+                    category, detail = self._recover_branch(pyautogui, issue)
+                    detail = f"{stage}: {detail}"
+                labels = {
+                    "gravado": "Gravado",
+                    "duplicado": "Já cadastrado; filial ignorada",
+                    "ignorado": "Filial ignorada por alerta ou falha",
+                    "indeterminado": "Gravação não confirmada; verificar depois",
+                }
+                self._add_history(branch, code, section, f"{labels[category]} — {detail}", category)
+                counts[category] += 1
                 completed += 1
-                self._queue_progress(completed, len(branches), branch["label"], progress_status)
+                self._queue_progress(completed, len(branches), branch["label"], labels[category])
 
-            summary = {
-                "saved": saved_count,
-                "duplicates": duplicate_count,
-                "total": len(branches),
-                "duration": time.monotonic() - started_at,
-            }
+            summary = {"counts": counts, "total": len(branches), "duration": time.monotonic() - started_at}
             self.after(0, lambda value=summary: self._finished(value))
         except Exception as exc:
             branch_label = current_branch["label"] if current_branch else "preparação do lote"
             error = f"Filial {current_index}/{len(branches)} — {branch_label}: {exc}"
+            if current_branch is not None and completed < current_index:
+                try:
+                    self._add_history(current_branch, code, section, f"Interrompido — {getattr(self, '_stage', '')}: {exc}", "interrompido")
+                except OSError:
+                    pass
             snapshot = {"completed": completed, "total": len(branches), "branch": branch_label}
             self.after(0, lambda message=error, state=snapshot: self._failed(message, state))
 
-    def _add_history(self, branch, code, section, status):
+    def _add_history(self, branch, code, section, status, category):
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         history = self._read_history()
         history.append({
             "data_hora": datetime.now().astimezone().isoformat(timespec="seconds"),
             "filial": branch["label"], "requisitante": code, "secao": section,
-            "status": status,
+            "resultado": category, "status": status,
         })
-        HISTORY_FILE.write_text(json.dumps(history, ensure_ascii=False, indent=2), encoding="utf-8")
+        temporary = HISTORY_FILE.with_suffix(".tmp")
+        temporary.write_text(json.dumps(history, ensure_ascii=False, indent=2), encoding="utf-8")
+        temporary.replace(HISTORY_FILE)
 
     def _stopped(self, text):
         self.deiconify()
@@ -810,8 +973,10 @@ class RequisitanteApp(tk.Tk):
         messagebox.showinfo(
             "Lote concluído",
             f"Filiais processadas: {summary['total']}\n"
-            f"Cadastros gravados: {summary['saved']}\n"
-            f"Duplicidades ignoradas: {summary['duplicates']}\n"
+            f"Cadastros gravados: {summary['counts']['gravado']}\n"
+            f"Já cadastrados: {summary['counts']['duplicado']}\n"
+            f"Ignorados por alerta/falha: {summary['counts']['ignorado']}\n"
+            f"Gravações não confirmadas: {summary['counts']['indeterminado']}\n"
             f"Tempo decorrido: {elapsed}",
             parent=self,
         )
@@ -845,14 +1010,18 @@ class RequisitanteApp(tk.Tk):
         win.geometry("1120x520")
         win.minsize(760, 360)
         records = self._read_history()
-        duplicate_count = sum(
-            any(marker in str(item.get("status", "")).casefold() for marker in ("duplic", "já cadastrado", "ja cadastrado", "filial ignorada"))
-            for item in records
-        )
+        counts = {"gravado": 0, "duplicado": 0, "ignorado": 0, "indeterminado": 0, "interrompido": 0}
+        for item in records:
+            result = item.get("resultado")
+            if result not in counts:
+                status = self._normalize(str(item.get("status", "")))
+                result = "duplicado" if any(word in status for word in ("duplic", "ja cadastrado")) else "gravado" if any(word in status for word in ("gravada", "gravado", "linha confirmada", "linha pendente salva")) else "indeterminado"
+            counts[result] += 1
         ttk.Label(
             win,
-            text=f"{len(records)} registro(s) • {len(records) - duplicate_count} gravado(s) • {duplicate_count} duplicidade(s) ignorada(s)",
-            font=("Segoe UI", 10, "bold"),
+            text=(f"{len(records)} registros • {counts['gravado']} gravados • {counts['duplicado']} já cadastrados • "
+                  f"{counts['ignorado']} ignorados • {counts['indeterminado'] + counts['interrompido']} para conferir"),
+            font=("Segoe UI", 10, "bold"), wraplength=1040,
         ).pack(anchor="w", padx=14, pady=(14, 8))
         grid = ttk.Frame(win)
         grid.pack(fill="both", expand=True, padx=14, pady=(0, 10))
@@ -890,7 +1059,7 @@ class RequisitanteApp(tk.Tk):
                 return
             try:
                 with open(destination, "w", newline="", encoding="utf-8-sig") as output:
-                    writer = csv.DictWriter(output, fieldnames=("data_hora", "filial", "requisitante", "secao", "status"), delimiter=";", extrasaction="ignore")
+                    writer = csv.DictWriter(output, fieldnames=("data_hora", "filial", "requisitante", "secao", "resultado", "status"), delimiter=";", extrasaction="ignore")
                     writer.writeheader()
                     writer.writerows(records)
             except OSError as exc:
