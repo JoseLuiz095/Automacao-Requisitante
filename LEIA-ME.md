@@ -19,7 +19,7 @@ No Windows com Python 3.12 instalado, execute `GERAR_EXE.bat`. Depois execute `I
 ## Publicar uma versão
 
 1. Faça as alterações em um clone do repositório (`git clone https://github.com/JoseLuiz095/Automacao-Requisitante.git`). Uma pasta extraída de ZIP não possui o histórico necessário para publicar.
-2. Incremente `APP_VERSION` em `automacao_requisitante.py` (por exemplo, de `1.0.8` para `1.0.9`).
+2. Incremente `APP_VERSION` em `automacao_requisitante.py` (por exemplo, de `1.0.9` para `1.0.10`).
 3. Execute `PUBLICAR_GITHUB.bat` e informe a mensagem do commit e a versão da publicação. O GitHub Actions compila o `.exe` e cria uma publicação com o executável e um ZIP instalável.
 
 Na primeira execução, o Git pode solicitar autenticação. O repositório está configurado no BAT como `https://github.com/JoseLuiz095/Automacao-Requisitante.git`.
@@ -61,6 +61,33 @@ O atualizador aguarda o encerramento de todas as instâncias do executável, inc
 - Se o programa perder foco, o Auditor for encerrado, não for possível identificar a janela correta ou o formulário não fechar após as tentativas limitadas, o lote para. Nunca avança a outra filial com uma tentativa anterior ainda aberta.
 
 Antes de iniciar, deixe exatamente uma instância principal do Auditor aberta, sem mensagens nem edição pendente, e mantenha o monitor em 1920 × 1080. O novo fluxo exige confirmação somente no início do lote. Para publicar, inclua os três novos arquivos PNG de `assets` e o Python atualizado no mesmo commit, usando a tag `v1.0.8`.
+
+## Gestão operacional — versão 1.0.9
+
+### Escolha das filiais
+
+- **Uma filial:** selecione apenas a unidade que receberá a operação.
+- **Intervalo:** selecione a primeira e a última, ambas incluídas, na ordem original do Auditor.
+- **Lista personalizada:** escolha unidades específicas, adicione todas ou remova as que não deseja processar. Use Subir/Descer para definir a sequência. Não há repetição da mesma filial.
+
+### Retomar um lote
+
+O aplicativo grava o identificador do lote, a operação, o código, os parâmetros, a fila e o resultado de cada filial em `%LOCALAPPDATA%\AutomacaoRequisitanteAuditor\lote_atual.json`. O avanço ocorre apenas depois de fechar com segurança a janela da tentativa. Em caso de interrupção, o cartão **Continuar trabalho** informa a próxima filial. Feche avisos e finalize ou descarte qualquer alteração pendente no Auditor antes de clicar em **Retomar lote**. As filiais com resultado registrado não são reprocessadas; a filial em andamento é consultada novamente.
+
+Durante a execução, **Ctrl + Shift + F9** solicita pausa entre filiais, sem interromper uma gravação ativa. Se o atalho estiver ocupado por outro programa, a pausa por atalho pode não funcionar, mas os pontos de retomada continuam salvos. Caso inicie outro lote, o programa pede confirmação para arquivar o anterior. O histórico mostra a operação, o resultado e o identificador do lote e pode ser exportado.
+
+### Inativar requisitante
+
+1. Selecione **Inativar requisitante**, informe o código e selecione as filiais.
+2. O aplicativo abre a aba Requisitante em modo de consulta, pesquisa pelos registros disponíveis usando os botões Primeiro/Próximo e compara o código lido nos campos do Auditor.
+3. Somente quando encontrar o código exato e a situação Ativo, aciona **F4 — Edita registro**. Altera somente a situação para Inativo, valida os campos e confirma pelo V. Se aparecer uma confirmação de gravação válida da tabela Requisitante, responde Sim; avisos durante a tentativa seguem o fluxo de descarte (Não).
+4. Registra separadamente os casos já inativos, não encontrados, ignorados e de gravação não confirmada. Não exclui registros e não cria outro requisitante nesta operação.
+
+A pesquisa direta pelo filtro do Auditor ainda não foi mapeada; a consulta atual navega pelos registros e possui limite de 240 segundos ou 2.000 registros por filial. Se não conseguir concluir a pesquisa, registra a filial como ignorada, não como inexistente. Caso os controles não permitam ler o código/situação de forma confiável, não edita nenhum registro. A operação depende do ambiente visual do Auditor (1920 × 1080), assim como o cadastro. Valide primeiro em uma filial de teste com um código ativo e outro já inativo/ausente. A versão foi revisada sem acesso a uma instância Windows do Auditor para homologar a inativação.
+
+### Atualização para 1.0.9
+
+Publique o código, todos os PNG novos de `assets` e os arquivos atualizados no clone existente. Use a tag inédita `v1.0.9`; aguarde o workflow gerar o executável. Depois, atualize pelo botão do aplicativo instalado.
 
 ## Requisitos de publicação
 

@@ -1,4 +1,4 @@
-"""Automatiza o cadastro de Requisitante no Sistema Auditor via PyAutoGUI."""
+"""Automatiza o cadastro e a inativação de Requisitantes no Sistema Auditor."""
 
 from __future__ import annotations
 
@@ -15,13 +15,14 @@ import tempfile
 import urllib.request
 import webbrowser
 import unicodedata
+import uuid
 from ctypes import wintypes
 from datetime import datetime
 from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-APP_VERSION = "1.0.8"
+APP_VERSION = "1.0.9"
 APP_NAME = f"Automação de Requisitante — Auditor v{APP_VERSION}"
 GITHUB_REPO = "JoseLuiz095/Automacao-Requisitante"
 GITHUB_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -82,11 +83,100 @@ BRANCH_LABELS = [f"{code} - {name}" for code, name in BRANCHES]
 BRANCH_CODES = [code for code, _ in BRANCHES]
 
 
+OPERATION_LABELS = {"cadastrar": "Cadastro", "inativar": "Inativação"}
+RESULT_LABELS = {
+    "gravado": "Gravado", "duplicado": "Já cadastrado; filial ignorada",
+    "ja_inativo": "Já inativo", "nao_encontrado": "Requisitante não encontrado",
+    "ignorado": "Filial ignorada por alerta ou falha", "indeterminado": "Gravação não confirmada; verificar depois",
+}
+BATCH_FILE = DATA_DIR / "lote_atual.json"
+
+
+def branch_by_code(code):
+    return {"code": code, "label": BRANCH_LABELS[BRANCH_CODES.index(code)]}
+
+
+def valid_input(value):
+    return isinstance(value, str) and bool(value) and value.isascii() and value.isalnum()
+
+
+def now_iso():
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def new_batch(operation, branches, code, section, checked):
+    return {"schema": 1, "id": uuid.uuid4().hex, "operation": operation, "branches": [b["code"] for b in branches],
+            "code": code, "section": section, "checked": bool(checked), "results": [], "status": "pendente",
+            "current": None, "reason": "", "created_at": now_iso(), "updated_at": now_iso()}
+
+
+def validate_batch(batch):
+    if not isinstance(batch, dict) or batch.get("schema") != 1:
+        raise ValueError("Formato de lote não reconhecido.")
+    if not isinstance(batch.get("id"), str) or not re.fullmatch(r"[a-f0-9]{32}", batch["id"]):
+        raise ValueError("Identificador do lote inválido.")
+    if batch.get("operation") not in OPERATION_LABELS or not valid_input(batch.get("code")):
+        raise ValueError("Operação ou requisitante inválido.")
+    section = batch.get("section")
+    if not isinstance(section, str) or (section and not valid_input(section)) or type(batch.get("checked")) is not bool:
+        raise ValueError("Dados do lote inválidos.")
+    branches, results = batch.get("branches"), batch.get("results")
+    if (not isinstance(branches, list) or not branches or any(not isinstance(c, str) or c not in BRANCH_CODES for c in branches)
+            or len(set(branches)) != len(branches)):
+        raise ValueError("Lista de filiais inválida.")
+    if not isinstance(results, list) or len(results) > len(branches):
+        raise ValueError("Progresso inválido.")
+    for i, row in enumerate(results):
+        if (not isinstance(row, dict) or row.get("branch") != branches[i] or row.get("category") not in RESULT_LABELS
+                or not isinstance(row.get("detail"), str) or not isinstance(row.get("at"), str)):
+            raise ValueError("O progresso não corresponde à ordem original das filiais.")
+    if batch.get("status") not in ("pendente", "executando", "pausado", "interrompido", "concluido", "arquivado"):
+        raise ValueError("Estado de lote inválido.")
+    if batch.get("status") == "concluido" and len(results) != len(branches):
+        raise ValueError("Lote concluído sem todos os resultados.")
+    return batch
+
+
+def atomic_json(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with temp.open("w", encoding="utf-8") as stream:
+            json.dump(value, stream, ensure_ascii=False, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp, path)
+    finally:
+        try:
+            temp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def save_batch(batch):
+    validate_batch(batch)
+    batch["updated_at"] = now_iso()
+    atomic_json(BATCH_FILE, batch)
+
+
+def load_batch():
+    try:
+        return validate_batch(json.loads(BATCH_FILE.read_text(encoding="utf-8")))
+    except FileNotFoundError:
+        return None
+
+
+def archive_batch(batch):
+    archived = dict(batch, status="arquivado", updated_at=now_iso())
+    atomic_json(DATA_DIR / "lotes_arquivados" / f"lote_{batch['id']}.json", archived)
+
+
 class BranchIssue(RuntimeError):
-    def __init__(self, message, duplicate=False, dialog=None):
+    def __init__(self, message, duplicate=False, dialog=None, category=None):
         super().__init__(message)
         self.duplicate = duplicate
         self.dialog = dialog
+        self.category = category
 
 
 class UnsafeAuditorState(RuntimeError):
@@ -97,220 +187,465 @@ class RequisitanteApp(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(APP_NAME)
-        self.geometry("960x880")
-        self.minsize(760, 640)
-        self.resizable(True, True)
-        self.configure(bg="#eef2f7")
+        self.geometry("1080x830")
+        self.minsize(770, 630)
+        self.configure(bg="#edf2f7")
+        self.operation_var = tk.StringVar(value="cadastrar")
+        self.selection_var = tk.StringVar(value="intervalo")
         self.start_branch_var = tk.StringVar()
         self.end_branch_var = tk.StringVar()
         self.code_var = tk.StringVar()
         self.section_var = tk.StringVar()
         self.check_var = tk.BooleanVar(value=True)
         self.preview_var = tk.StringVar()
-        self.status_var = tk.StringVar(value="Preencha os dados e revise o intervalo antes de iniciar.")
+        self.selected_count_var = tk.StringVar(value="0 filiais")
+        self.status_var = tk.StringVar(value="Pronto para configurar um novo lote.")
         self.progress_var = tk.DoubleVar(value=0)
         self.progress_summary_var = tk.StringVar(value="Nenhuma filial processada.")
-        self.current_branch_var = tk.StringVar(value="O andamento do lote aparecerá aqui.")
+        self.current_branch_var = tk.StringVar(value="O andamento será exibido aqui.")
+        self.resume_var = tk.StringVar(value="Nenhum lote pendente.")
+        self.custom_label_var = tk.StringVar(value="Nenhuma filial selecionada")
+        self._custom_codes = []
         self._form_widgets = []
+        self._busy = False
+        self._update_installing = False
+        self._pause_requested = threading.Event()
+        self._latest_release = None
+        self._update_check_running = False
         self._build()
         for var in (self.start_branch_var, self.end_branch_var, self.code_var, self.section_var, self.check_var):
             var.trace_add("write", self._update_preview)
-        self._update_preview()
-        self._latest_release = None
-        self._update_check_running = False
+        self.selection_var.trace_add("write", self._refresh_selection)
+        self.operation_var.trace_add("write", self._refresh_operation)
+        self._refresh_selection()
+        self._refresh_operation()
+        self._refresh_resume()
         self.after(2500, self._check_for_updates)
 
     def _build(self):
         style = ttk.Style(self)
         style.theme_use("clam")
-        style.configure("TFrame", background="#eef2f7")
-        style.configure("Card.TFrame", background="#ffffff")
-        style.configure("Header.TFrame", background="#17365d")
-        style.configure("TLabel", background="#eef2f7", foreground="#233044", font=("Segoe UI", 10))
-        style.configure("Card.TLabel", background="#ffffff", foreground="#233044", font=("Segoe UI", 10))
-        style.configure("HeaderTitle.TLabel", background="#17365d", foreground="#ffffff", font=("Segoe UI", 21, "bold"))
-        style.configure("HeaderSubtitle.TLabel", background="#17365d", foreground="#dce8f5", font=("Segoe UI", 10))
-        style.configure("Version.TLabel", background="#274b73", foreground="#ffffff", font=("Segoe UI", 9, "bold"), padding=(9, 5))
-        style.configure("Title.TLabel", background="#eef2f7", foreground="#14345b", font=("Segoe UI", 21, "bold"))
-        style.configure("Subtitle.TLabel", background="#eef2f7", foreground="#53657b", font=("Segoe UI", 10))
-        style.configure("Section.TLabel", background="#ffffff", foreground="#17365d", font=("Segoe UI", 12, "bold"))
-        style.configure("Hint.TLabel", background="#ffffff", foreground="#64748b", font=("Segoe UI", 9))
-        style.configure("TButton", font=("Segoe UI", 10), padding=(12, 8))
-        style.configure("Primary.TButton", font=("Segoe UI", 10, "bold"), padding=(14, 9))
-        style.configure("TEntry", padding=7)
+        bg, card, navy, ink, muted, blue = "#edf2f7", "#ffffff", "#102c49", "#172b43", "#5c7089", "#175cd3"
+        style.configure("TFrame", background=bg)
+        style.configure("Card.TFrame", background=card)
+        style.configure("Header.TFrame", background=navy)
+        style.configure("TLabel", background=bg, foreground=ink, font=("Segoe UI", 10))
+        style.configure("Card.TLabel", background=card, foreground=ink, font=("Segoe UI", 10))
+        style.configure("HeaderTitle.TLabel", background=navy, foreground="#ffffff", font=("Segoe UI", 23, "bold"))
+        style.configure("HeaderSubtitle.TLabel", background=navy, foreground="#c4d6e9", font=("Segoe UI", 10))
+        style.configure("Version.TLabel", background="#224866", foreground="#e9f3fc", font=("Segoe UI", 9, "bold"), padding=(10, 6))
+        style.configure("Subtitle.TLabel", background=bg, foreground=muted, font=("Segoe UI", 9))
+        style.configure("Section.TLabel", background=card, foreground=navy, font=("Segoe UI", 12, "bold"))
+        style.configure("Hint.TLabel", background=card, foreground=muted, font=("Segoe UI", 9))
+        style.configure("Count.TLabel", background="#e7f0ff", foreground="#164f9e", font=("Segoe UI", 10, "bold"), padding=(9, 5))
+        style.configure("TButton", font=("Segoe UI", 10), padding=(12, 8), background="#f7f9fc", foreground=ink, bordercolor="#d3deea")
+        style.map("TButton", background=[("active", "#e2ebf7"), ("disabled", "#eef2f7")], foreground=[("disabled", "#9baaba")])
+        style.configure("Primary.TButton", font=("Segoe UI", 10, "bold"), padding=(16, 11), background=blue, foreground="white", bordercolor=blue, lightcolor=blue, darkcolor=blue)
+        style.map("Primary.TButton", background=[("disabled", "#b4c5da"), ("active", "#114cae")], foreground=[("disabled", "#ffffff"), ("!disabled", "#ffffff")])
+        style.configure("Danger.TButton", font=("Segoe UI", 10, "bold"), padding=(16, 11), background="#b54708", foreground="white", bordercolor="#b54708")
+        style.map("Danger.TButton", background=[("disabled", "#d8c2b2"), ("active", "#923a06")], foreground=[("!disabled", "white"), ("disabled", "white")])
+        style.configure("Choice.TRadiobutton", background=card, foreground=ink, font=("Segoe UI", 10, "bold"), padding=(8, 5))
+        style.map("Choice.TRadiobutton", background=[("active", "#eaf2ff"), ("selected", "#eaf2ff")], foreground=[("disabled", "#9baaba"), ("selected", blue)])
+        style.configure("Card.TCheckbutton", background=card, foreground=ink, font=("Segoe UI", 9))
+        style.map("Card.TCheckbutton", background=[("active", card)])
+        style.configure("TEntry", padding=8, fieldbackground="#f8fafc")
         style.configure("TCombobox", padding=7)
-        style.configure("Horizontal.TProgressbar", troughcolor="#dbe4ef", background="#2474b5", thickness=12)
+        style.configure("Horizontal.TProgressbar", troughcolor="#e2eaf3", background=blue, thickness=10, bordercolor="#e2eaf3")
+        style.configure("Treeview", font=("Segoe UI", 10), rowheight=28)
+        style.configure("Treeview.Heading", font=("Segoe UI", 10, "bold"))
+
+        header = ttk.Frame(self, style="Header.TFrame", padding=(24, 16))
+        header.pack(fill="x")
+        header.columnconfigure(0, weight=1)
+        ttk.Label(header, text="Requisitantes", style="HeaderTitle.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(header, text="Auditor  /  Gestão de cadastros por filial", style="HeaderSubtitle.TLabel").grid(row=1, column=0, sticky="w", pady=(3, 0))
+        ttk.Label(header, text=f"v{APP_VERSION}", style="Version.TLabel").grid(row=0, column=1, rowspan=2, sticky="e")
+
+        footer = ttk.Frame(self, padding=(20, 10))
+        footer.pack(side="bottom", fill="x")
+        actions = ttk.Frame(footer)
+        actions.pack(fill="x")
+        self.start_button = ttk.Button(actions, text="Iniciar cadastro", style="Primary.TButton", command=self.start)
+        self.start_button.pack(side="left")
+        self.clear_button = ttk.Button(actions, text="Limpar dados", command=self.clear)
+        self.clear_button.pack(side="left", padx=(8, 0))
+        self.history_button = ttk.Button(actions, text="Histórico", command=self.show_history)
+        self.history_button.pack(side="right")
+        self.update_button = ttk.Button(actions, text="Verificar atualização", command=self._open_update, state="disabled")
+        self.update_button.pack(side="right", padx=(0, 8))
+        ttk.Label(footer, textvariable=self.status_var, style="Subtitle.TLabel", wraplength=950).pack(anchor="w", pady=(7, 0))
+        self.update_status_var = tk.StringVar(value="Consultando atualizações…")
+        ttk.Label(footer, textvariable=self.update_status_var, style="Subtitle.TLabel", wraplength=950).pack(anchor="w", pady=(2, 0))
 
         shell = ttk.Frame(self)
         shell.pack(fill="both", expand=True)
-        canvas = tk.Canvas(shell, bg="#eef2f7", highlightthickness=0)
+        canvas = tk.Canvas(shell, bg=bg, highlightthickness=0)
         scrollbar = ttk.Scrollbar(shell, orient="vertical", command=canvas.yview)
         canvas.configure(yscrollcommand=scrollbar.set)
         scrollbar.pack(side="right", fill="y")
         canvas.pack(side="left", fill="both", expand=True)
-        outer = ttk.Frame(canvas, padding=(22, 18))
+        outer = ttk.Frame(canvas, padding=(20, 16))
         content_id = canvas.create_window((0, 0), window=outer, anchor="nw")
         outer.bind("<Configure>", lambda _event: canvas.configure(scrollregion=canvas.bbox("all")))
         canvas.bind("<Configure>", lambda event: canvas.itemconfigure(content_id, width=event.width))
-
-        def scroll_form(event):
+        def scroll(event):
             hovered = self.winfo_containing(event.x_root, event.y_root)
             if hovered is not None and str(hovered).startswith(str(canvas)):
                 canvas.yview_scroll(int(-event.delta / 120), "units")
+        canvas.bind_all("<MouseWheel>", scroll)
 
-        canvas.bind_all("<MouseWheel>", scroll_form)
+        resume = ttk.Frame(outer, style="Card.TFrame", padding=(16, 11))
+        resume.pack(fill="x", pady=(0, 10))
+        resume.columnconfigure(0, weight=1)
+        ttk.Label(resume, text="Continuar trabalho", style="Section.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(resume, textvariable=self.resume_var, style="Hint.TLabel", wraplength=670).grid(row=1, column=0, sticky="w", pady=(4, 0))
+        self.resume_button = ttk.Button(resume, text="Retomar lote", command=self.resume_pending, state="disabled")
+        self.resume_button.grid(row=0, column=1, rowspan=2, sticky="e", padx=(12, 0))
 
-        header = ttk.Frame(outer, style="Header.TFrame", padding=(18, 14))
-        header.pack(fill="x", pady=(0, 12))
-        header.columnconfigure(0, weight=1)
-        ttk.Label(header, text="Cadastro de requisitante", style="HeaderTitle.TLabel").grid(row=0, column=0, sticky="w")
-        ttk.Label(header, text=f"Auditor • automação em lote • versão {APP_VERSION}", style="HeaderSubtitle.TLabel").grid(row=1, column=0, sticky="w", pady=(3, 0))
-        ttk.Label(header, text=f"v{APP_VERSION}", style="Version.TLabel").grid(row=0, column=1, rowspan=2, sticky="e", padx=(12, 0))
+        operation = ttk.Frame(outer, style="Card.TFrame", padding=(16, 12))
+        operation.pack(fill="x", pady=(0, 10))
+        ttk.Label(operation, text="Operação", style="Section.TLabel").pack(anchor="w")
+        op_row = ttk.Frame(operation, style="Card.TFrame")
+        op_row.pack(fill="x", pady=(7, 5))
+        self.op_create = ttk.Radiobutton(op_row, text="Cadastrar requisitante", value="cadastrar", variable=self.operation_var, style="Choice.TRadiobutton")
+        self.op_create.pack(side="left", padx=(0, 12))
+        self.op_inactivate = ttk.Radiobutton(op_row, text="Inativar requisitante", value="inativar", variable=self.operation_var, style="Choice.TRadiobutton")
+        self.op_inactivate.pack(side="left")
+        self.operation_hint = ttk.Label(operation, style="Hint.TLabel", wraplength=895)
+        self.operation_hint.pack(anchor="w")
 
-        branch_card = ttk.Frame(outer, style="Card.TFrame", padding=17)
-        branch_card.pack(fill="x", pady=(0, 12))
-        ttk.Label(branch_card, text="1. Selecione o intervalo de filiais", style="Section.TLabel").grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 10))
-        ttk.Label(branch_card, text="Filial inicial", style="Card.TLabel").grid(row=1, column=0, sticky="w")
-        ttk.Label(branch_card, text="Filial final (incluída)", style="Card.TLabel").grid(row=1, column=2, sticky="w")
-        self.start_combo = ttk.Combobox(branch_card, textvariable=self.start_branch_var, values=BRANCH_LABELS, state="readonly")
-        self.start_combo.grid(row=2, column=0, sticky="ew", padx=(0, 10), pady=(4, 8))
-        ttk.Label(branch_card, text="até", style="Card.TLabel").grid(row=2, column=1, padx=4)
-        self.end_combo = ttk.Combobox(branch_card, textvariable=self.end_branch_var, values=BRANCH_LABELS, state="readonly")
-        self.end_combo.grid(row=2, column=2, sticky="ew", padx=(10, 0), pady=(4, 8))
-        ttk.Label(branch_card, text="A ordem segue exatamente a lista de filiais enviada. Para uma filial só, selecione-a nos dois campos.", style="Hint.TLabel").grid(row=3, column=0, columnspan=3, sticky="w")
-        branch_card.columnconfigure(0, weight=1)
-        branch_card.columnconfigure(2, weight=1)
+        branch = ttk.Frame(outer, style="Card.TFrame", padding=(16, 13))
+        branch.pack(fill="x", pady=(0, 10))
+        branch_header = ttk.Frame(branch, style="Card.TFrame")
+        branch_header.pack(fill="x")
+        ttk.Label(branch_header, text="Filiais", style="Section.TLabel").pack(side="left")
+        ttk.Label(branch_header, textvariable=self.selected_count_var, style="Count.TLabel").pack(side="right")
+        modes = ttk.Frame(branch, style="Card.TFrame")
+        modes.pack(fill="x", pady=(6, 5))
+        self.mode_buttons = []
+        for text, value in (("Uma filial", "unica"), ("Intervalo", "intervalo"), ("Lista personalizada", "lista")):
+            widget = ttk.Radiobutton(modes, text=text, value=value, variable=self.selection_var, style="Choice.TRadiobutton")
+            widget.pack(side="left", padx=(0, 8))
+            self.mode_buttons.append(widget)
+        self.range_frame = ttk.Frame(branch, style="Card.TFrame")
+        self.range_frame.pack(fill="x")
+        self.range_frame.columnconfigure(0, weight=1)
+        self.range_frame.columnconfigure(1, weight=1)
+        self.start_label = ttk.Label(self.range_frame, text="Filial inicial", style="Card.TLabel")
+        self.start_label.grid(row=0, column=0, sticky="w")
+        self.end_label = ttk.Label(self.range_frame, text="Filial final (incluída)", style="Card.TLabel")
+        self.end_label.grid(row=0, column=1, sticky="w", padx=(12, 0))
+        self.start_combo = ttk.Combobox(self.range_frame, textvariable=self.start_branch_var, values=BRANCH_LABELS, state="readonly")
+        self.start_combo.grid(row=1, column=0, sticky="ew", pady=(4, 0))
+        self.end_combo = ttk.Combobox(self.range_frame, textvariable=self.end_branch_var, values=BRANCH_LABELS, state="readonly")
+        self.end_combo.grid(row=1, column=1, sticky="ew", padx=(12, 0), pady=(4, 0))
+        self.custom_frame = ttk.Frame(branch, style="Card.TFrame")
+        self.custom_frame.columnconfigure(0, weight=1)
+        ttk.Label(self.custom_frame, textvariable=self.custom_label_var, style="Card.TLabel", wraplength=700).grid(row=0, column=0, sticky="w")
+        self.custom_button = ttk.Button(self.custom_frame, text="Selecionar e ordenar", command=self.choose_branches)
+        self.custom_button.grid(row=0, column=1, sticky="e", padx=(10, 0))
 
-        data_card = ttk.Frame(outer, style="Card.TFrame", padding=17)
-        data_card.pack(fill="x", pady=(0, 12))
-        ttk.Label(data_card, text="2. Preencha os dados do requisitante", style="Section.TLabel").grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 10))
+        data_card = ttk.Frame(outer, style="Card.TFrame", padding=(16, 13))
+        data_card.pack(fill="x", pady=(0, 10))
+        ttk.Label(data_card, text="Dados do requisitante", style="Section.TLabel").grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
         ttk.Label(data_card, text="Código do requisitante *", style="Card.TLabel").grid(row=1, column=0, sticky="w")
-        ttk.Label(data_card, text="Código da seção (opcional)", style="Card.TLabel").grid(row=1, column=1, sticky="w", padx=(14, 0))
+        self.section_label = ttk.Label(data_card, text="Código da seção (opcional)", style="Card.TLabel")
+        self.section_label.grid(row=1, column=1, sticky="w", padx=(14, 0))
         self.code_entry = ttk.Entry(data_card, textvariable=self.code_var)
-        self.code_entry.grid(row=2, column=0, sticky="ew", pady=(4, 10), padx=(0, 14))
+        self.code_entry.grid(row=2, column=0, sticky="ew", pady=(4, 7))
         self.section_entry = ttk.Entry(data_card, textvariable=self.section_var)
-        self.section_entry.grid(row=2, column=1, sticky="ew", pady=(4, 10), padx=(14, 0))
-        self.check_button = ttk.Checkbutton(
-            data_card,
-            text="Marcar ‘Somente requisitar para este requisitante quando seu usuário estiver logado’",
-            variable=self.check_var,
-        )
+        self.section_entry.grid(row=2, column=1, sticky="ew", pady=(4, 7), padx=(14, 0))
+        self.check_button = ttk.Checkbutton(data_card, text="Somente requisitar quando o usuário estiver logado", variable=self.check_var, style="Card.TCheckbutton")
         self.check_button.grid(row=3, column=0, columnspan=2, sticky="w")
-        self._form_widgets = [self.start_combo, self.end_combo, self.code_entry, self.section_entry, self.check_button]
+        self.inactive_hint = ttk.Label(data_card, text="A inativação altera somente a situação do registro encontrado.", style="Hint.TLabel", wraplength=875)
+        self.inactive_hint.grid(row=3, column=0, columnspan=2, sticky="w")
+        self.inactive_hint.grid_remove()
         data_card.columnconfigure(0, weight=1)
         data_card.columnconfigure(1, weight=1)
 
-        preview_card = ttk.Frame(outer, style="Card.TFrame", padding=17)
-        preview_card.pack(fill="x", pady=(0, 12))
-        ttk.Label(preview_card, text="3. Prévia antes da automação", style="Section.TLabel").pack(anchor="w", pady=(0, 7))
-        ttk.Label(preview_card, textvariable=self.preview_var, style="Card.TLabel", justify="left", wraplength=840).pack(anchor="w")
-        ttk.Label(preview_card, text="Padrões do vídeo: situação Ativo; almoxarifados, origem, destino e operações em branco.", style="Hint.TLabel", wraplength=840).pack(anchor="w", pady=(8, 0))
-
-        flow = ttk.Frame(outer, style="Card.TFrame", padding=15)
-        flow.pack(fill="x")
-        ttk.Label(flow, text="Como o bot vai executar", style="Section.TLabel").pack(anchor="w", pady=(0, 5))
-        ttk.Label(flow, text=(
-            "Sistemas → Produtos → Diversos → seleciona cada filial → aba Requisitante → preenche e salva os dados.\n"
-            "O lote salva e segue automaticamente. Se houver uma validação, fecha a tentativa com Não e avança. O histórico identifica filiais gravadas, já cadastradas e com pendências."
-        ), style="Card.TLabel", wraplength=840).pack(anchor="w")
-
-        progress_card = ttk.Frame(outer, style="Card.TFrame", padding=15)
-        progress_card.pack(fill="x", pady=(12, 0))
-        ttk.Label(progress_card, text="Acompanhamento do lote", style="Section.TLabel").pack(anchor="w", pady=(0, 6))
-        ttk.Label(progress_card, textvariable=self.progress_summary_var, style="Card.TLabel").pack(anchor="w")
-        self.progress_bar = ttk.Progressbar(progress_card, orient="horizontal", mode="determinate", maximum=1, variable=self.progress_var)
-        self.progress_bar.pack(fill="x", pady=(8, 5))
-        ttk.Label(progress_card, textvariable=self.current_branch_var, style="Hint.TLabel", wraplength=840).pack(anchor="w")
-
-        buttons = ttk.Frame(outer)
-        buttons.pack(fill="x", pady=(14, 8))
-        self.start_button = ttk.Button(buttons, text="Iniciar automação", style="Primary.TButton", command=self.start)
-        self.start_button.pack(side="left")
-        self.clear_button = ttk.Button(buttons, text="Limpar", command=self.clear)
-        self.clear_button.pack(side="left", padx=8)
-        ttk.Button(buttons, text="Histórico", command=self.show_history).pack(side="right")
-        ttk.Label(outer, textvariable=self.status_var, style="Subtitle.TLabel", wraplength=800).pack(anchor="w")
-        update_row = ttk.Frame(outer)
-        update_row.pack(fill="x", pady=(5, 0))
-        self.update_status_var = tk.StringVar(value="Atualizações: aguardando consulta ao GitHub.")
-        ttk.Label(update_row, textvariable=self.update_status_var, style="Subtitle.TLabel", wraplength=650).pack(side="left", anchor="w")
-        self.update_button = ttk.Button(update_row, text="Ver atualização", command=self._open_update, state="disabled")
-        self.update_button.pack(side="right")
+        progress = ttk.Frame(outer, style="Card.TFrame", padding=(16, 12))
+        progress.pack(fill="x")
+        ttk.Label(progress, text="Resumo e acompanhamento", style="Section.TLabel").pack(anchor="w")
+        ttk.Label(progress, textvariable=self.preview_var, style="Card.TLabel", wraplength=890, justify="left").pack(anchor="w", pady=(6, 8))
+        ttk.Separator(progress).pack(fill="x", pady=(0, 8))
+        ttk.Label(progress, textvariable=self.progress_summary_var, style="Card.TLabel").pack(anchor="w")
+        self.progress_bar = ttk.Progressbar(progress, orient="horizontal", mode="determinate", maximum=1, variable=self.progress_var)
+        self.progress_bar.pack(fill="x", pady=7)
+        ttk.Label(progress, textvariable=self.current_branch_var, style="Hint.TLabel", wraplength=890).pack(anchor="w")
+        self._form_widgets = [self.op_create, self.op_inactivate, *self.mode_buttons, self.start_combo, self.end_combo, self.custom_button, self.code_entry, self.section_entry, self.check_button]
 
     def _selected_range(self):
+        mode = self.selection_var.get()
+        if mode == "lista":
+            return [branch_by_code(code) for code in self._custom_codes if code in BRANCH_CODES]
         start_label = self.start_branch_var.get()
-        end_label = self.end_branch_var.get()
-        if start_label not in BRANCH_LABELS or end_label not in BRANCH_LABELS:
+        if start_label not in BRANCH_LABELS:
             return []
         start = BRANCH_LABELS.index(start_label)
+        if mode == "unica":
+            return [branch_by_code(BRANCH_CODES[start])]
+        end_label = self.end_branch_var.get()
+        if end_label not in BRANCH_LABELS:
+            return []
         end = BRANCH_LABELS.index(end_label)
         if end < start:
             return []
-        return [{"code": BRANCH_CODES[i], "label": BRANCH_LABELS[i]} for i in range(start, end + 1)]
+        return [branch_by_code(code) for code in BRANCH_CODES[start:end + 1]]
+
+    def _refresh_selection(self, *_):
+        mode = self.selection_var.get()
+        if mode == "lista":
+            self.range_frame.pack_forget()
+            self.custom_frame.pack(fill="x")
+        else:
+            self.custom_frame.pack_forget()
+            self.range_frame.pack(fill="x")
+            self.start_label.configure(text="Filial" if mode == "unica" else "Filial inicial")
+            if mode == "unica":
+                self.end_label.grid_remove()
+                self.end_combo.grid_remove()
+                self.start_combo.grid_configure(columnspan=2)
+            else:
+                self.start_combo.grid_configure(columnspan=1)
+                self.end_label.grid()
+                self.end_combo.grid()
+        self._update_preview()
+
+    def _refresh_operation(self, *_):
+        inactivate = self.operation_var.get() == "inativar"
+        self.start_button.configure(text="Iniciar inativação" if inactivate else "Iniciar cadastro", style="Danger.TButton" if inactivate else "Primary.TButton")
+        self.operation_hint.configure(text=("Pesquisa pelo código, confere o registro e altera a situação para Inativo." if inactivate else "Inclui um novo requisitante ativo em cada filial selecionada."))
+        if inactivate:
+            self.section_label.grid_remove()
+            self.section_entry.grid_remove()
+            self.code_entry.grid_configure(columnspan=2)
+            self.check_button.grid_remove()
+            self.inactive_hint.grid()
+        else:
+            self.code_entry.grid_configure(columnspan=1)
+            self.section_label.grid()
+            self.section_entry.grid()
+            self.check_button.grid()
+            self.inactive_hint.grid_remove()
+        self._update_preview()
+
+    def choose_branches(self):
+        win = tk.Toplevel(self)
+        win.title("Selecionar filiais e ordem")
+        win.geometry("940x570")
+        win.minsize(730, 450)
+        win.transient(self)
+        win.grab_set()
+        chosen = list(self._custom_codes)
+        available = list(BRANCH_CODES)
+        ttk.Label(win, text="Escolha as filiais e organize a ordem de execução", font=("Segoe UI", 12, "bold")).pack(anchor="w", padx=18, pady=(16, 5))
+        area = ttk.Frame(win, padding=(16, 6))
+        area.pack(fill="both", expand=True)
+        area.columnconfigure(0, weight=1)
+        area.columnconfigure(2, weight=1)
+        area.rowconfigure(1, weight=1)
+        ttk.Label(area, text="Filiais disponíveis").grid(row=0, column=0, sticky="w")
+        ttk.Label(area, text="Fila de execução (de cima para baixo)").grid(row=0, column=2, sticky="w")
+        left_frame = ttk.Frame(area)
+        left_frame.grid(row=1, column=0, sticky="nsew", pady=(5, 0))
+        right_frame = ttk.Frame(area)
+        right_frame.grid(row=1, column=2, sticky="nsew", pady=(5, 0))
+        def list_widget(parent):
+            widget = tk.Listbox(parent, selectmode="extended", exportselection=False, font=("Segoe UI", 10), bg="white", fg="#172b43", selectbackground="#175cd3", relief="flat", highlightthickness=1, highlightcolor="#175cd3")
+            sc = ttk.Scrollbar(parent, orient="vertical", command=widget.yview)
+            widget.configure(yscrollcommand=sc.set)
+            sc.pack(side="right", fill="y")
+            widget.pack(fill="both", expand=True)
+            return widget
+        left, right = list_widget(left_frame), list_widget(right_frame)
+        def refresh(selection=()):
+            available[:] = [c for c in BRANCH_CODES if c not in chosen]
+            left.delete(0, "end")
+            right.delete(0, "end")
+            for c in available:
+                left.insert("end", branch_by_code(c)["label"])
+            for i, c in enumerate(chosen, 1):
+                right.insert("end", f"{i:02}. {branch_by_code(c)['label']}")
+            for index in selection:
+                right.selection_set(index)
+        def add(all_branches=False):
+            codes = available[:] if all_branches else [available[i] for i in left.curselection()]
+            chosen.extend(codes)
+            refresh()
+        def remove():
+            for i in reversed(right.curselection()):
+                del chosen[i]
+            refresh()
+        def move(delta):
+            indices = list(right.curselection())
+            if not indices or (delta < 0 and indices[0] == 0) or (delta > 0 and indices[-1] == len(chosen)-1):
+                return
+            for i in (indices if delta < 0 else reversed(indices)):
+                chosen[i], chosen[i+delta] = chosen[i+delta], chosen[i]
+            refresh([i+delta for i in indices])
+        middle = ttk.Frame(area)
+        middle.grid(row=1, column=1, padx=12)
+        for text, action in (("Adicionar →", add), ("← Remover", remove), ("Todas →", lambda: add(True)), ("Limpar fila", lambda: (chosen.clear(), refresh())), ("Subir ↑", lambda: move(-1)), ("Descer ↓", lambda: move(1))):
+            ttk.Button(middle, text=text, command=action).pack(fill="x", pady=3)
+        left.bind("<Double-Button-1>", lambda _e: add())
+        right.bind("<Double-Button-1>", lambda _e: remove())
+        refresh()
+        bottom = ttk.Frame(win, padding=(16, 12))
+        bottom.pack(fill="x")
+        def apply():
+            self._custom_codes = chosen[:]
+            self._update_preview()
+            win.destroy()
+        ttk.Button(bottom, text="Cancelar", command=win.destroy).pack(side="right")
+        ttk.Button(bottom, text="Aplicar seleção", style="Primary.TButton", command=apply).pack(side="right", padx=8)
 
     def _update_preview(self, *_):
         branches = self._selected_range()
+        self.selected_count_var.set(f"{len(branches)} {'filial' if len(branches) == 1 else 'filiais'}")
+        if self._custom_codes:
+            shown = [branch_by_code(c)["label"] for c in self._custom_codes[:3]]
+            self.custom_label_var.set(f"{len(self._custom_codes)} na fila: " + " → ".join(shown) + (" → …" if len(self._custom_codes) > 3 else ""))
+        else:
+            self.custom_label_var.set("Nenhuma filial selecionada")
         if not branches:
-            range_text = "Selecione uma faixa válida de filiais (a filial final deve estar depois ou igual à inicial)."
+            range_text = "Selecione as filiais onde a operação será executada."
         else:
             names = [branch["label"] for branch in branches]
-            shown = names if len(names) <= 5 else names[:3] + ["…"] + names[-1:]
-            range_text = f"{len(branches)} filial(is): " + " → ".join(shown)
-        code = self.code_var.get().strip() or "(não informado)"
-        section = self.section_var.get().strip() or "(em branco)"
-        check = "marcado" if self.check_var.get() else "desmarcado"
-        self.preview_var.set(f"{range_text}\nRequisitante: {code}   •   Seção: {section}   •   Checkbox: {check}")
+            shown = names if len(names) <= 4 else names[:2] + ["…"] + names[-1:]
+            range_text = " → ".join(shown)
+        code = self.code_var.get().strip() or "não informado"
+        if self.operation_var.get() == "inativar":
+            detail = f"Inativação • Requisitante {code} • Situação desejada: Inativo"
+        else:
+            section = self.section_var.get().strip() or "em branco"
+            detail = f"Cadastro • Requisitante {code} • Seção: {section} • Ativo"
+        self.preview_var.set(f"{range_text}\n{detail}")
 
     def clear(self):
         self.start_branch_var.set("")
         self.end_branch_var.set("")
+        self._custom_codes = []
         self.code_var.set("")
         self.section_var.set("")
         self.check_var.set(True)
-        self.status_var.set("Preencha os dados e revise o intervalo antes de iniciar.")
+        self._update_preview()
+        self.status_var.set("Pronto para configurar um novo lote.")
         self.progress_var.set(0)
         self.progress_bar.configure(maximum=1)
         self.progress_summary_var.set("Nenhuma filial processada.")
-        self.current_branch_var.set("O andamento do lote aparecerá aqui.")
+        self.current_branch_var.set("O andamento será exibido aqui.")
+        self._refresh_resume()
 
     def _set_form_enabled(self, enabled):
+        self._busy = not enabled
         for widget in self._form_widgets:
-            if isinstance(widget, ttk.Combobox):
-                widget.configure(state="readonly" if enabled else "disabled")
-            else:
-                widget.configure(state="normal" if enabled else "disabled")
-        self.start_button.configure(state="normal" if enabled else "disabled")
-        self.clear_button.configure(state="normal" if enabled else "disabled")
+            widget.configure(state=("readonly" if isinstance(widget, ttk.Combobox) else "normal") if enabled else "disabled")
+        for widget in (self.start_button, self.clear_button, self.history_button):
+            widget.configure(state="normal" if enabled else "disabled")
+        if enabled:
+            self.update_button.configure(state="normal" if not self._update_installing else "disabled")
+            self._refresh_resume()
+        else:
+            self.resume_button.configure(state="disabled")
+            self.update_button.configure(state="disabled")
+
+    def _refresh_resume(self):
+        try:
+            pending = load_batch()
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            self.resume_var.set(f"Não foi possível ler o ponto de retomada: {exc}")
+            self.resume_button.configure(state="disabled")
+            return
+        if pending and pending["status"] not in ("concluido", "arquivado"):
+            completed = len(pending["results"])
+            total = len(pending["branches"])
+            label = branch_by_code(pending["branches"][completed])["label"] if completed < total else "Finalizar histórico"
+            operation = OPERATION_LABELS[pending["operation"]]
+            self.resume_var.set(f"{operation} • Requisitante {pending['code']} • {completed}/{total}\nPróxima etapa: {label}")
+            self.resume_button.configure(state="disabled" if self._busy or self._update_installing else "normal")
+            if not self._busy and not self.progress_var.get():
+                self.progress_bar.configure(maximum=total)
+                self.progress_var.set(completed)
+                self.progress_summary_var.set(f"{completed} de {total} filiais processadas no lote salvo.")
+                self.current_branch_var.set(f"Retomar: {label}")
+        else:
+            self.resume_var.set("Nenhum lote pendente. O andamento é salvo a cada filial.")
+            self.resume_button.configure(state="disabled")
 
     def start(self):
-        branches = self._selected_range()
-        code = self.code_var.get().strip()
-        section = self.section_var.get().strip()
-        if not branches or not code:
-            messagebox.showwarning("Dados incompletos", "Selecione filial inicial e final em uma ordem válida e informe o código do requisitante.", parent=self)
+        if self._busy or self._update_installing:
             return
-        if not code.isascii() or not code.isalnum() or (section and (not section.isascii() or not section.isalnum())):
+        branches = self._selected_range()
+        operation = self.operation_var.get()
+        code = self.code_var.get().strip()
+        section = self.section_var.get().strip() if operation == "cadastrar" else ""
+        checked = self.check_var.get() if operation == "cadastrar" else False
+        if not branches or not code:
+            messagebox.showwarning("Dados incompletos", "Selecione pelo menos uma filial e informe o código do requisitante.", parent=self)
+            return
+        if not valid_input(code) or (section and not valid_input(section)):
             messagebox.showwarning("Formato não suportado", "Use letras sem acento e números nos campos que o bot digita.", parent=self)
             return
-        summary = (
-            f"Intervalo: {branches[0]['label']} até {branches[-1]['label']} ({len(branches)} filial(is))\n"
-            f"Requisitante: {code}\nSeção: {section or '(em branco)'}\n"
-            f"Situação: Ativo\nCheckbox: {'marcado' if self.check_var.get() else 'desmarcado'}\n\n"
-            "O bot salvará cada filial e seguirá automaticamente; alertas serão tratados e registrados no histórico.\n"
-            "Antes de iniciar, deixe o Auditor na tela principal e não use mouse/teclado durante o lote.\n\n"
-            "Confirme somente o início do lote:"
-        )
+        try:
+            pending = load_batch()
+        except (OSError, ValueError, TypeError, KeyError):
+            messagebox.showerror("Lote salvo inválido", f"O arquivo de retomada não pôde ser lido. Preserve-o para diagnóstico:\n{BATCH_FILE}", parent=self)
+            return
+        replacing = bool(pending and pending["status"] not in ("concluido", "arquivado"))
+        extra = "\n\nExiste um lote pendente. Ao iniciar um novo, o anterior será arquivado." if replacing else ""
+        summary = (f"Operação: {OPERATION_LABELS[operation]}\nRequisitante: {code}\n"
+                   f"Filiais: {len(branches)}\nPrimeira: {branches[0]['label']}\nÚltima: {branches[-1]['label']}\n"
+                   + (f"Seção: {section or '(em branco)'}\n" if operation == "cadastrar" else "Situação desejada: Inativo\n")
+                   + "\nDeixe o Auditor sem mensagens nem edições pendentes. O lote segue automaticamente e salva o andamento.\nCtrl + Shift + F9: solicitar pausa após a filial atual." + extra)
         if not messagebox.askokcancel("Revisar e iniciar", summary, parent=self):
             return
-        self.progress_bar.configure(maximum=len(branches))
-        self.progress_var.set(0)
-        self.progress_summary_var.set(f"0 de {len(branches)} filiais processadas.")
+        batch = new_batch(operation, branches, code, section, checked)
+        try:
+            if replacing:
+                archive_batch(pending)
+            save_batch(batch)
+        except OSError as exc:
+            messagebox.showerror("Não foi possível salvar o lote", str(exc), parent=self)
+            return
+        self._launch_batch(batch)
+
+    def resume_pending(self):
+        if self._busy or self._update_installing:
+            return
+        try:
+            batch = load_batch()
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            messagebox.showerror("Falha na retomada", str(exc), parent=self)
+            return
+        if not batch or batch["status"] in ("concluido", "arquivado"):
+            self._refresh_resume()
+            return
+        done = len(batch["results"])
+        total = len(batch["branches"])
+        next_branch = branch_by_code(batch["branches"][done])["label"] if done < total else "Finalizar o histórico"
+        if not messagebox.askokcancel("Retomar lote", f"{OPERATION_LABELS[batch['operation']]} • Requisitante {batch['code']}\n{done} de {total} filiais processadas.\nPróxima: {next_branch}\n\nFeche mensagens e descarte ou finalize qualquer edição anterior no Auditor. A filial que estava em execução será pesquisada/processada novamente, sem repetir as anteriores.", parent=self):
+            return
+        self.operation_var.set(batch["operation"])
+        self._custom_codes = batch["branches"][:]
+        self.selection_var.set("lista")
+        self.code_var.set(batch["code"])
+        self.section_var.set(batch["section"])
+        self.check_var.set(batch["checked"])
+        self._update_preview()
+        self._launch_batch(batch)
+
+    def _launch_batch(self, batch):
+        total = len(batch["branches"])
+        completed = len(batch["results"])
+        self._pause_requested.clear()
+        self.progress_bar.configure(maximum=total)
+        self.progress_var.set(completed)
+        self.progress_summary_var.set(f"{completed} de {total} filiais processadas.")
         self.current_branch_var.set("Preparando o Auditor…")
         self._set_form_enabled(False)
-        self.start_button.configure(state="disabled")
-        self.status_var.set("Aguardando 5 segundos para iniciar...")
+        self.status_var.set("Execução iniciada. Ctrl + Shift + F9 solicita pausa ao fim da filial.")
         self.iconify()
-        threading.Thread(target=self._run_sequence, args=(branches, code, section, self.check_var.get()), daemon=True).start()
+        threading.Thread(target=self._run_sequence, args=(batch,), daemon=True).start()
 
     @staticmethod
     def _normalize(text):
@@ -688,9 +1023,157 @@ class RequisitanteApp(tk.Tk):
                 if self._normalize(dialog[1]) == "informacao" and (known_empty or title_only):
                     if self._click_dialog_button(dialog, "OK", pyautogui) and self._wait_dialog_gone(pyautogui, dialog):
                         self._guard(pyautogui, seconds=0.5, form=True)
-                        return
+                        return "empty" if known_empty else "unknown_info"
                 raise self._dialog_issue(pyautogui, dialog)
             time.sleep(0.2)
+        return None
+
+    def _record_field(self, hwnd, x, y):
+        """Identifica o controle real sob a posição esperada; não interpreta texto da tela por aproximação."""
+        if not self._point_in_window(hwnd, x, y):
+            raise BranchIssue("Campo de requisitante/situação não identificado no formulário.")
+        # WindowFromPoint pode pular controles desabilitados (comuns no modo de consulta).
+        candidates = []
+        for child in self._enum_windows(hwnd):
+            if not any(kind in self._window_class(child).casefold() for kind in ("edit", "combo")):
+                continue
+            left, top, width, height = self._window_rect(child)
+            if left <= x < left + width and top <= y < top + height:
+                candidates.append((width * height, child))
+        if candidates:
+            return min(candidates)[1]
+        raise BranchIssue("O controle do campo não permite leitura confiável; nenhuma alteração será feita.")
+
+    def _read_field(self, hwnd):
+        buffer = ctypes.create_unicode_buffer(512)
+        result = ctypes.c_size_t()
+        ok = self._user32.SendMessageTimeoutW(hwnd, 0x000D, len(buffer), ctypes.addressof(buffer), 2, 1200, ctypes.byref(result))
+        if not ok:
+            raise BranchIssue("O Auditor não respondeu à leitura do campo.")
+        return buffer.value.strip()
+
+    def _requisitante_points(self, pyautogui):
+        hwnd = self._form_active()
+        x, y, w, h = self._window_rect(hwnd)
+        label = self._locate_template(pyautogui, "label_requisitante.png", (x, y, w, min(h, 650)), timeout=5, form=True)
+        return hwnd, (label[0] + 135, label[1] + 10), (label[0] + 132, label[1] + 55)
+
+    def _record_code(self, pyautogui, points):
+        self._guard(pyautogui, form=True)
+        hwnd, code_point, _ = points
+        if self._form_active() != hwnd:
+            raise UnsafeAuditorState("O formulário mudou durante a pesquisa.")
+        return self._read_field(self._record_field(hwnd, *code_point))
+
+    def _record_status(self, pyautogui, points):
+        self._guard(pyautogui, form=True)
+        hwnd, _, status_point = points
+        if self._form_active() != hwnd:
+            raise UnsafeAuditorState("O formulário mudou durante a leitura da situação.")
+        return self._normalize(self._read_field(self._record_field(hwnd, *status_point)))
+
+    def _navigation_state(self, pyautogui, name):
+        # Ícones da barra do Auditor, recortados da gravação real. Comparação em cores.
+        region = (230, 970, 42, 55) if name == "primeiro" else (283, 970, 42, 55)
+        enabled = self._template_match(pyautogui, f"btn_{name}_registro.png", region, threshold=0.80, color=True)
+        disabled = self._template_match(pyautogui, f"btn_{name}_desabilitado.png", region, threshold=0.80, color=True)
+        if enabled and (not disabled or enabled[4] >= disabled[4] + 0.04):
+            return "enabled", enabled
+        if disabled and (not enabled or disabled[4] >= enabled[4] + 0.04):
+            return "disabled", disabled
+        return "uncertain", None
+
+    def _navigate_record(self, pyautogui, match):
+        x, y, w, h, _ = match
+        self._click_checked(pyautogui, x + w // 2, y + h // 2, form=True, target=self._auditor_hwnd, settle=0.3)
+
+    def _find_requisitante(self, pyautogui, code, points):
+        """Pesquisa por leitura exata do código, sem digitar em campos de cadastro."""
+        current = self._record_code(pyautogui, points)
+        if current == code:
+            return
+        first_state, first = self._navigation_state(pyautogui, "primeiro")
+        if first_state == "enabled":
+            self._navigate_record(pyautogui, first)
+            self._guard(pyautogui, seconds=0.7, form=True)
+        elif first_state != "disabled":
+            raise BranchIssue("Não consegui identificar o início da lista de requisitantes.")
+        seen = set()
+        deadline = time.monotonic() + 240
+        while time.monotonic() < deadline and len(seen) < 2000:
+            current = self._record_code(pyautogui, points)
+            if current == code:
+                return
+            state, next_button = self._navigation_state(pyautogui, "proximo")
+            if state == "disabled":
+                raise BranchIssue("Código não encontrado entre os registros disponíveis.", category="nao_encontrado")
+            if state != "enabled" or not current or current in seen:
+                raise BranchIssue("Não foi possível confirmar a navegação ou leitura de todos os registros.")
+            seen.add(current)
+            self._navigate_record(pyautogui, next_button)
+            change_deadline = time.monotonic() + 3
+            while time.monotonic() < change_deadline:
+                new_code = self._record_code(pyautogui, points)
+                if new_code and new_code != current:
+                    break
+                time.sleep(0.15)
+            else:
+                if self._navigation_state(pyautogui, "proximo")[0] == "disabled":
+                    # O registro atual já tinha sido lido; fim da lista.
+                    raise BranchIssue("Código não encontrado entre os registros disponíveis.", category="nao_encontrado")
+                raise BranchIssue("A navegação não mudou o código do registro.")
+        raise BranchIssue("Limite de pesquisa atingido; não foi possível confirmar se o código existe.")
+
+    def _inactivate_requisitante(self, pyautogui, code):
+        self._stage = "abertura da aba Requisitante"
+        hwnd = self._form_active()
+        x, y, w, h = self._window_rect(hwnd)
+        self._click_template(pyautogui, "tab_requisitante.png", (x, y, w, min(h, 180)), form=True, target=hwnd, settle=0)
+        if self._dismiss_empty_search(pyautogui) == "empty":
+            raise BranchIssue("A filial não tem registros para pesquisar.", category="nao_encontrado")
+        self._stage = "pesquisa do requisitante"
+        points = self._requisitante_points(pyautogui)
+        if self._checkmark_state(pyautogui)[0] != "inactive":
+            raise BranchIssue("A pesquisa não está em modo de consulta.")
+        self._find_requisitante(pyautogui, code, points)
+        status = self._record_status(pyautogui, points)
+        if status == "inativo":
+            raise BranchIssue("O requisitante já está inativo.", category="ja_inativo")
+        if status != "ativo" or self._record_code(pyautogui, points) != code:
+            raise BranchIssue("Não foi possível conferir o código e a situação ativa.")
+        self._stage = "edição do requisitante (F4)"
+        if not self._template_match(pyautogui, "btn_editar_registro.png", (92, 970, 40, 55), threshold=0.85, color=True):
+            raise BranchIssue("O botão Edita registro (F4) não está habilitado.")
+        self._guard(pyautogui, form=True)
+        pyautogui.press("f4")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            self._guard(pyautogui, form=True)
+            if self._checkmark_state(pyautogui)[0] == "active":
+                break
+            time.sleep(0.2)
+        else:
+            raise BranchIssue("O F4 não habilitou a edição.")
+        points = self._requisitante_points(pyautogui)
+        if self._record_code(pyautogui, points) != code or self._record_status(pyautogui, points) != "ativo":
+            raise BranchIssue("O código ou a situação mudaram após F4; edição descartada.")
+        self._stage = "alteração da situação para Inativo"
+        hwnd, _, status_point = points
+        if not self._user32.IsWindowEnabled(self._record_field(hwnd, *status_point)):
+            raise BranchIssue("O campo Situação não está habilitado.")
+        self._click_checked(pyautogui, *status_point, form=True, target=hwnd)
+        pyautogui.write("Inativo", interval=0.12)
+        self._guard(pyautogui, form=True)
+        pyautogui.press("enter")
+        self._guard(pyautogui, seconds=0.8, form=True)
+        if self._record_code(pyautogui, points) != code or self._record_status(pyautogui, points) != "inativo":
+            raise BranchIssue("Não foi possível confirmar código e situação Inativo antes de salvar.")
+
+    def _verify_inactive_after_save(self, pyautogui, code):
+        self._stage = "verificação da situação após salvar"
+        points = self._requisitante_points(pyautogui)
+        if self._record_code(pyautogui, points) != code or self._record_status(pyautogui, points) != "inativo":
+            raise BranchIssue("A situação Inativo não pôde ser confirmada após o salvamento.")
 
     def _checkmark_state(self, pyautogui):
         region = (0, 970, 260, 55)
@@ -703,7 +1186,7 @@ class RequisitanteApp(tk.Tk):
         return "uncertain", None
 
     def _confirm_requisitante_row(self, pyautogui):
-        self._stage = "confirmação da inclusão (V)"
+        self._stage = "confirmação do registro (V)"
         deadline = time.monotonic() + 6
         while time.monotonic() < deadline:
             self._guard(pyautogui, form=True)
@@ -712,7 +1195,7 @@ class RequisitanteApp(tk.Tk):
                 break
             time.sleep(0.2)
         else:
-            raise BranchIssue("O V de inclusão não ficou habilitado.")
+            raise BranchIssue("O V de confirmação não ficou habilitado.")
         x, y, w, h, _ = match
         self._click_checked(pyautogui, x + w // 2, y + h // 2, form=True, settle=0)
         self._commit_attempted = True
@@ -737,7 +1220,7 @@ class RequisitanteApp(tk.Tk):
         if not self._user32.PostMessageW(self._branch_form, 0x0010, 0, 0):
             raise UnsafeAuditorState("Não foi possível solicitar o fechamento da janela da filial.")
 
-    def _close_and_save_branch(self, pyautogui, row_state):
+    def _close_and_save_branch(self, pyautogui, row_state, *, inactivation=False):
         self._stage = "fechamento e gravação da filial"
         self._guard(pyautogui, form=True)
         self._request_close_form()
@@ -756,12 +1239,16 @@ class RequisitanteApp(tk.Tk):
                 if dialog[0] in replied:
                     time.sleep(0.2)
                     continue
-                # Linha já confirmada pelo V: não gravar de novo. Pendente válida: salvar apenas esta tabela.
-                label = "Não" if row_state == "posted" or saved_by_dialog else "Sim"
+                # Mantém o fluxo de cadastro original. Na inativação válida, confirma a gravação
+                # da tabela caso o V tenha apenas efetivado a alteração no formulário.
+                label = "Não" if saved_by_dialog or (row_state == "posted" and not inactivation) else "Sim"
                 # Não autoriza salvamento de outra aba caso o texto seja legível.
                 readable = self._normalize(self._dialog_text(dialog))
                 if "tabela de" in readable and "tabela de requisitante" not in readable:
                     raise BranchIssue("A confirmação se refere a outra tabela; salvamento recusado.", dialog=dialog)
+                if inactivation and label == "Sim" and "tabela de requisitante" not in readable:
+                    if not self._template_match(pyautogui, "msg_salvar_requisitante.png", self._window_rect(dialog[0]), threshold=0.86):
+                        raise BranchIssue("Não consegui confirmar que a solicitação de gravação pertence à tabela de Requisitante.", dialog=dialog)
                 if not self._click_dialog_button(dialog, label, pyautogui):
                     raise BranchIssue(f"Não consegui responder {label} à confirmação de gravação.")
                 replied.add(dialog[0])
@@ -866,7 +1353,7 @@ class RequisitanteApp(tk.Tk):
             else:
                 closed_since = closed_since or time.monotonic()
                 if time.monotonic() - closed_since >= 2:
-                    category = "duplicado" if duplicate else "indeterminado" if self._commit_attempted else "ignorado"
+                    category = "duplicado" if duplicate else "indeterminado" if self._commit_attempted else (issue.category or "ignorado")
                     detail = "; ".join(details)[:500]
                     if screenshot:
                         detail += f" | Imagem: {screenshot}"
@@ -883,35 +1370,83 @@ class RequisitanteApp(tk.Tk):
     def _queue_progress(self, completed, total, branch_label, outcome):
         self.after(0, lambda: self._publish_progress(completed, total, branch_label, outcome))
 
-    def _run_sequence(self, branches, code, section, checked):
-        counts = {"gravado": 0, "duplicado": 0, "ignorado": 0, "indeterminado": 0}
-        completed = 0
-        current_branch = None
-        current_index = 0
-        started_at = time.monotonic()
+    def _pause_hotkey_loop(self, stop_event):
+        """Registra uma combinação global enquanto o lote roda; não envia teclas ao Auditor."""
+        if sys.platform != "win32":
+            return
+        api = ctypes.WinDLL("user32", use_last_error=True)
+        api.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
+        api.RegisterHotKey.restype = wintypes.BOOL
+        api.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
+        api.UnregisterHotKey.restype = wintypes.BOOL
+        api.PeekMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT, wintypes.UINT]
+        api.PeekMessageW.restype = wintypes.BOOL
+        hotkey_id = 0x1749
+        # Ctrl + Shift + F9, MOD_NOREPEAT. Se já estiver ocupada, o checkpoint continua funcionando.
+        if not api.RegisterHotKey(None, hotkey_id, 0x4000 | 0x0002 | 0x0004, 0x78):
+            return
         try:
-            import pyautogui
-            pyautogui.FAILSAFE = True
-            screen = pyautogui.size()
-            if tuple(screen) != REFERENCE_SIZE:
-                raise UnsafeAuditorState(f"Resolução detectada: {screen.width}x{screen.height}. O fluxo foi mapeado para 1920x1080.")
-            time.sleep(5)
-            self._bind_auditor()
-            if self._checkmark_state(pyautogui)[0] == "active":
-                raise UnsafeAuditorState("O Auditor já tem uma inclusão/alteração em andamento. Finalize-a antes de iniciar.")
-            for current_index, branch in enumerate(branches, start=1):
+            msg = wintypes.MSG()
+            while not stop_event.wait(0.08):
+                while api.PeekMessageW(ctypes.byref(msg), None, 0x0312, 0x0312, 1):
+                    if msg.wParam == hotkey_id:
+                        self._pause_requested.set()
+        finally:
+            api.UnregisterHotKey(None, hotkey_id)
+
+    def _run_sequence(self, batch):
+        branches = [branch_by_code(code) for code in batch["branches"]]
+        operation, code, section, checked = batch["operation"], batch["code"], batch["section"], batch["checked"]
+        completed = len(batch["results"])
+        current_branch = None
+        current_index = completed
+        started_at = time.monotonic()
+        stop_hotkey = threading.Event()
+        hotkey = threading.Thread(target=self._pause_hotkey_loop, args=(stop_hotkey,), daemon=True)
+        hotkey.start()
+        try:
+            batch.update(status="executando", reason="")
+            save_batch(batch)
+            self._sync_batch_history(batch)
+            if completed < len(branches):
+                import pyautogui
+                pyautogui.FAILSAFE = True
+                screen = pyautogui.size()
+                if tuple(screen) != REFERENCE_SIZE:
+                    raise UnsafeAuditorState(f"Resolução detectada: {screen.width}x{screen.height}. O fluxo foi mapeado para 1920x1080.")
+                time.sleep(5)
+                self._bind_auditor()
+                if self._checkmark_state(pyautogui)[0] == "active":
+                    raise UnsafeAuditorState("O Auditor já tem uma inclusão/alteração em andamento. Finalize-a antes de retomar.")
+            for current_index in range(completed, len(branches)):
+                if self._pause_requested.is_set():
+                    batch.update(status="pausado", current=None, reason="Pausa solicitada pelo operador.")
+                    save_batch(batch)
+                    self.after(0, lambda: self._stopped("Lote pausado. O próximo passo está salvo."))
+                    return
+                branch = branches[current_index]
                 current_branch = branch
                 self._branch_baseline = self._diversos_forms()
                 self._branch_form = None
                 self._commit_attempted = False
                 self._stage = "início da filial"
+                batch.update(current=branch["code"], reason="")
+                # Grava o ponto antes de qualquer clique. Uma queda nesta filial permite repetir só esta tentativa.
+                save_batch(batch)
                 self._queue_progress(completed, len(branches), branch["label"], "em andamento")
                 try:
-                    # Um novo formulário é identificado do início ao fechamento de cada tentativa.
                     self._open_branch(pyautogui, branch)
-                    self._fill_requisitante(pyautogui, code, section, checked)
+                    if operation == "inativar":
+                        self._inactivate_requisitante(pyautogui, code)
+                    else:
+                        self._fill_requisitante(pyautogui, code, section, checked)
                     row_state = self._confirm_requisitante_row(pyautogui)
-                    category, detail = self._close_and_save_branch(pyautogui, row_state)
+                    if operation == "inativar" and row_state == "posted":
+                        self._verify_inactive_after_save(pyautogui, code)
+                    category, detail = self._close_and_save_branch(pyautogui, row_state, inactivation=operation == "inativar")
+                    if operation == "inativar" and row_state == "pending" and category == "gravado":
+                        # A janela foi fechada por Sim, mas não houve leitura posterior do status.
+                        category, detail = "indeterminado", "Salvamento solicitado; situação final não conferida na tela."
                 except BranchIssue as issue:
                     if self._stage == "abertura da filial" and not issue.dialog and not self._auditor_dialogs() and not self._refresh_branch_form():
                         raise UnsafeAuditorState(f"Não consegui concluir a abertura: {issue}") from issue
@@ -919,48 +1454,79 @@ class RequisitanteApp(tk.Tk):
                     self._queue_progress(completed, len(branches), branch["label"], "encerrando tentativa e avançando")
                     category, detail = self._recover_branch(pyautogui, issue)
                     detail = f"{stage}: {detail}"
-                labels = {
-                    "gravado": "Gravado",
-                    "duplicado": "Já cadastrado; filial ignorada",
-                    "ignorado": "Filial ignorada por alerta ou falha",
-                    "indeterminado": "Gravação não confirmada; verificar depois",
-                }
-                self._add_history(branch, code, section, f"{labels[category]} — {detail}", category)
-                counts[category] += 1
-                completed += 1
-                self._queue_progress(completed, len(branches), branch["label"], labels[category])
-
-            summary = {"counts": counts, "total": len(branches), "duration": time.monotonic() - started_at}
+                # O checkpoint é a fonte do histórico. Só incrementa a fila depois do fechamento validado.
+                result = {"branch": branch["code"], "category": category, "detail": detail, "at": now_iso()}
+                batch["results"].append(result)
+                batch.update(current=None, reason="")
+                try:
+                    save_batch(batch)
+                except OSError:
+                    batch["results"].pop()
+                    batch["current"] = branch["code"]
+                    raise
+                completed = len(batch["results"])
+                self._sync_batch_history(batch)
+                label = "Inativado" if operation == "inativar" and category == "gravado" else RESULT_LABELS[category]
+                self._queue_progress(completed, len(branches), branch["label"], label)
+            batch.update(status="concluido", current=None, reason="")
+            save_batch(batch)
+            counts = {category: 0 for category in RESULT_LABELS}
+            for result in batch["results"]:
+                counts[result["category"]] += 1
+            summary = {"counts": counts, "total": len(branches), "duration": time.monotonic() - started_at, "operation": operation}
             self.after(0, lambda value=summary: self._finished(value))
         except Exception as exc:
-            branch_label = current_branch["label"] if current_branch else "preparação do lote"
-            error = f"Filial {current_index}/{len(branches)} — {branch_label}: {exc}"
-            if current_branch is not None and completed < current_index:
+            next_index = len(batch["results"])
+            branch_label = branches[next_index]["label"] if next_index < len(branches) else "finalização do histórico"
+            error = f"{branch_label}: {exc}"
+            batch.update(status="interrompido", reason=str(exc)[:1000], current=branches[next_index]["code"] if next_index < len(branches) else None)
+            try:
+                save_batch(batch)
+            except (OSError, ValueError) as checkpoint_error:
+                error += f"\nFalha ao gravar a retomada: {checkpoint_error}"
+            if current_branch is not None and next_index <= current_index and current_branch["code"] == batch["current"]:
                 try:
-                    self._add_history(current_branch, code, section, f"Interrompido — {getattr(self, '_stage', '')}: {exc}", "interrompido")
+                    self._add_interruption_history(batch, current_branch, f"Interrompido — {getattr(self, '_stage', '')}: {exc}")
                 except OSError:
                     pass
-            snapshot = {"completed": completed, "total": len(branches), "branch": branch_label}
+            snapshot = {"completed": next_index, "total": len(branches), "branch": branch_label}
             self.after(0, lambda message=error, state=snapshot: self._failed(message, state))
+        finally:
+            stop_hotkey.set()
+            hotkey.join(timeout=0.5)
 
-    def _add_history(self, branch, code, section, status, category):
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
+    @staticmethod
+    def _history_row(batch, branch_code, category, detail, at):
+        label = "Inativado" if batch["operation"] == "inativar" and category == "gravado" else RESULT_LABELS.get(category, "Interrompido")
+        return {"data_hora": at, "filial": branch_by_code(branch_code)["label"], "filial_codigo": branch_code,
+                "requisitante": batch["code"], "secao": batch["section"], "operacao": OPERATION_LABELS[batch["operation"]],
+                "lote_id": batch["id"], "resultado": category, "status": f"{label} — {detail}"}
+
+    def _sync_batch_history(self, batch):
         history = self._read_history()
-        history.append({
-            "data_hora": datetime.now().astimezone().isoformat(timespec="seconds"),
-            "filial": branch["label"], "requisitante": code, "secao": section,
-            "resultado": category, "status": status,
-        })
-        temporary = HISTORY_FILE.with_suffix(".tmp")
-        temporary.write_text(json.dumps(history, ensure_ascii=False, indent=2), encoding="utf-8")
-        temporary.replace(HISTORY_FILE)
+        existing = {(row.get("lote_id"), row.get("filial_codigo")) for row in history if row.get("resultado") != "interrompido"}
+        changed = False
+        for result in batch["results"]:
+            key = (batch["id"], result["branch"])
+            if key not in existing:
+                history.append(self._history_row(batch, result["branch"], result["category"], result["detail"], result["at"]))
+                existing.add(key)
+                changed = True
+        if changed:
+            atomic_json(HISTORY_FILE, history)
+
+    def _add_interruption_history(self, batch, branch, detail):
+        history = self._read_history()
+        history.append(self._history_row(batch, branch["code"], "interrompido", detail, now_iso()))
+        atomic_json(HISTORY_FILE, history)
 
     def _stopped(self, text):
         self.deiconify()
         self.lift()
         self._set_form_enabled(True)
         self.title(APP_NAME)
-        self.status_var.set(text + ". Confira o Auditor antes de reiniciar.")
+        self.status_var.set(text)
+        self.current_branch_var.set("Execução pausada entre filiais. Selecione Retomar lote quando quiser continuar.")
 
     def _finished(self, summary):
         self.deiconify()
@@ -970,16 +1536,13 @@ class RequisitanteApp(tk.Tk):
         self.status_var.set("Lote concluído. Confira o resumo e o histórico.")
         duration = int(summary["duration"])
         elapsed = f"{duration // 60} min {duration % 60} s" if duration >= 60 else f"{duration} s"
-        messagebox.showinfo(
-            "Lote concluído",
-            f"Filiais processadas: {summary['total']}\n"
-            f"Cadastros gravados: {summary['counts']['gravado']}\n"
-            f"Já cadastrados: {summary['counts']['duplicado']}\n"
-            f"Ignorados por alerta/falha: {summary['counts']['ignorado']}\n"
-            f"Gravações não confirmadas: {summary['counts']['indeterminado']}\n"
-            f"Tempo decorrido: {elapsed}",
-            parent=self,
-        )
+        counts = summary["counts"]
+        inactivate = summary["operation"] == "inativar"
+        success_label = "Requisitantes inativados" if inactivate else "Cadastros gravados"
+        result_text = f"Já inativos: {counts['ja_inativo']}\nNão encontrados: {counts['nao_encontrado']}\n" if inactivate else f"Já cadastrados: {counts['duplicado']}\n"
+        messagebox.showinfo("Lote concluído", f"Operação: {OPERATION_LABELS[summary['operation']]}\nFiliais processadas: {summary['total']}\n"
+                            f"{success_label}: {counts['gravado']}\n" + result_text + f"Ignorados por alerta/falha: {counts['ignorado']}\n"
+                            f"Gravações não confirmadas: {counts['indeterminado']}\nTempo desta execução: {elapsed}", parent=self)
 
     def _failed(self, error, progress=None):
         self.deiconify()
@@ -988,13 +1551,9 @@ class RequisitanteApp(tk.Tk):
         self.title(APP_NAME)
         if progress:
             self.progress_summary_var.set(f"{progress['completed']} de {progress['total']} filiais processadas antes da interrupção.")
-            self.current_branch_var.set(f"Interrompido na filial: {progress['branch']}")
-        self.status_var.set("Fluxo interrompido. Verifique o Auditor antes de continuar.")
-        messagebox.showerror(
-            "Fluxo interrompido",
-            f"{error}\n\nConfira a tela do Auditor antes de reiniciar. A filial indicada pode estar parcialmente preenchida.",
-            parent=self,
-        )
+            self.current_branch_var.set(f"Retomada na filial: {progress['branch']}")
+        self.status_var.set("Fluxo interrompido. O ponto de retomada foi preservado, se o arquivo estiver acessível.")
+        messagebox.showerror("Fluxo interrompido", f"{error}\n\nConfira a tela do Auditor, feche avisos e finalize ou descarte a edição pendente. Em seguida, clique em Retomar lote.", parent=self)
 
     @staticmethod
     def _read_history():
@@ -1006,11 +1565,11 @@ class RequisitanteApp(tk.Tk):
 
     def show_history(self):
         win = tk.Toplevel(self)
-        win.title("Histórico de cadastros")
+        win.title("Histórico de operações")
         win.geometry("1120x520")
         win.minsize(760, 360)
         records = self._read_history()
-        counts = {"gravado": 0, "duplicado": 0, "ignorado": 0, "indeterminado": 0, "interrompido": 0}
+        counts = {**{category: 0 for category in RESULT_LABELS}, "interrompido": 0}
         for item in records:
             result = item.get("resultado")
             if result not in counts:
@@ -1020,14 +1579,14 @@ class RequisitanteApp(tk.Tk):
         ttk.Label(
             win,
             text=(f"{len(records)} registros • {counts['gravado']} gravados • {counts['duplicado']} já cadastrados • "
-                  f"{counts['ignorado']} ignorados • {counts['indeterminado'] + counts['interrompido']} para conferir"),
+                  f"{counts['ja_inativo']} já inativos • {counts['nao_encontrado']} não encontrados • {counts['ignorado']} ignorados • {counts['indeterminado'] + counts['interrompido']} para conferir"),
             font=("Segoe UI", 10, "bold"), wraplength=1040,
         ).pack(anchor="w", padx=14, pady=(14, 8))
         grid = ttk.Frame(win)
         grid.pack(fill="both", expand=True, padx=14, pady=(0, 10))
-        columns = ("data", "filial", "requisitante", "secao", "status")
+        columns = ("data", "operacao", "filial", "requisitante", "secao", "status")
         tree = ttk.Treeview(grid, columns=columns, show="headings", height=16)
-        for col, title, width in (("data", "Data/hora", 185), ("filial", "Filial", 205), ("requisitante", "Requisitante", 130), ("secao", "Seção", 100), ("status", "Resultado", 460)):
+        for col, title, width in (("data", "Data/hora", 175), ("operacao", "Operação", 100), ("filial", "Filial", 205), ("requisitante", "Requisitante", 130), ("secao", "Seção", 100), ("status", "Resultado", 460)):
             tree.heading(col, text=title)
             tree.column(col, width=width, anchor="w", stretch=(col == "status"))
         vertical = ttk.Scrollbar(grid, orient="vertical", command=tree.yview)
@@ -1039,7 +1598,7 @@ class RequisitanteApp(tk.Tk):
         grid.rowconfigure(0, weight=1)
         grid.columnconfigure(0, weight=1)
         for item in reversed(records):
-            tree.insert("", "end", values=(item.get("data_hora"), item.get("filial"), item.get("requisitante"), item.get("secao"), item.get("status")))
+            tree.insert("", "end", values=(item.get("data_hora"), item.get("operacao", "Cadastro"), item.get("filial"), item.get("requisitante"), item.get("secao"), item.get("status")))
 
         actions = ttk.Frame(win)
         actions.pack(fill="x", padx=14, pady=(0, 14))
@@ -1059,7 +1618,7 @@ class RequisitanteApp(tk.Tk):
                 return
             try:
                 with open(destination, "w", newline="", encoding="utf-8-sig") as output:
-                    writer = csv.DictWriter(output, fieldnames=("data_hora", "filial", "requisitante", "secao", "resultado", "status"), delimiter=";", extrasaction="ignore")
+                    writer = csv.DictWriter(output, fieldnames=("data_hora", "operacao", "filial", "requisitante", "secao", "resultado", "status", "lote_id"), delimiter=";", extrasaction="ignore")
                     writer.writeheader()
                     writer.writerows(records)
             except OSError as exc:
@@ -1111,19 +1670,21 @@ class RequisitanteApp(tk.Tk):
         self._latest_release = release
         if available:
             self.update_status_var.set(f"Atualização v{release['version']} disponível no GitHub.")
-            self.update_button.configure(text="Atualizar aplicativo", state="normal")
+            self.update_button.configure(text="Atualizar aplicativo", state="disabled" if self._busy or self._update_installing else "normal")
         else:
             self.update_status_var.set(f"Aplicativo atualizado (v{APP_VERSION}).")
-            self.update_button.configure(text="Verificar atualização", state="normal")
+            self.update_button.configure(text="Verificar atualização", state="disabled" if self._busy or self._update_installing else "normal")
         self.after(UPDATE_CHECK_INTERVAL_MS, self._check_for_updates)
 
     def _show_update_unavailable(self):
         self._update_check_running = False
         self.update_status_var.set("Não foi possível consultar o GitHub agora; nova tentativa em 10 minutos.")
-        self.update_button.configure(text="Verificar atualização", state="normal")
+        self.update_button.configure(text="Verificar atualização", state="disabled" if self._busy or self._update_installing else "normal")
         self.after(UPDATE_CHECK_INTERVAL_MS, self._check_for_updates)
 
     def _open_update(self):
+        if self._busy or self._update_installing:
+            return
         release = self._latest_release
         if not release:
             self._check_for_updates()
@@ -1141,7 +1702,10 @@ class RequisitanteApp(tk.Tk):
             messagebox.showinfo("Atualização disponível", "A publicação ainda não contém o executável. Abra a página do GitHub para acompanhar a versão.", parent=self)
             return
         if messagebox.askyesno("Atualizar aplicativo", f"Baixar e instalar a versão {release['version']} agora? O aplicativo será fechado e reaberto ao terminar.", parent=self):
+            self._update_installing = True
             self.update_button.configure(state="disabled")
+            self.resume_button.configure(state="disabled")
+            self.start_button.configure(state="disabled")
             self.update_status_var.set("Baixando a atualização…")
             threading.Thread(
                 target=self._download_and_install_update,
@@ -1212,6 +1776,9 @@ class RequisitanteApp(tk.Tk):
             self.after(0, lambda error=str(exc): self._update_download_failed(error))
 
     def _update_download_failed(self, error):
+        self._update_installing = False
+        self.start_button.configure(state="normal")
+        self._refresh_resume()
         self.update_button.configure(state="normal")
         self.update_status_var.set("A atualização falhou. O aplicativo atual continua disponível.")
         messagebox.showerror("Falha na atualização", f"Não foi possível instalar a atualização:\n{error}", parent=self)
