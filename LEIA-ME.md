@@ -19,7 +19,7 @@ No Windows com Python 3.12 instalado, execute `GERAR_EXE.bat`. Depois execute `I
 ## Publicar uma versão
 
 1. Faça as alterações em um clone do repositório (`git clone https://github.com/JoseLuiz095/Automacao-Requisitante.git`). Uma pasta extraída de ZIP não possui o histórico necessário para publicar.
-2. Incremente `APP_VERSION` em `automacao_requisitante.py` (por exemplo, de `1.0.6` para `1.0.7`).
+2. Incremente `APP_VERSION` em `automacao_requisitante.py` (por exemplo, de `1.0.7` para `1.0.8`).
 3. Execute `PUBLICAR_GITHUB.bat` e informe a mensagem do commit e a versão da publicação. O GitHub Actions compila o `.exe` e cria uma publicação com o executável e um ZIP instalável.
 
 Na primeira execução, o Git pode solicitar autenticação. O repositório está configurado no BAT como `https://github.com/JoseLuiz095/Automacao-Requisitante.git`.
@@ -45,6 +45,10 @@ A automação não solicita revisão individual antes de salvar cada filial. A d
 ## Correção de publicação e atualização da versão 1.0.6
 
 A tela ganhou cabeçalho visual, rolagem e redimensionamento. O andamento mostra filiais concluídas e o status da filial atual; os campos ficam bloqueados durante a automação e a conclusão apresenta quantidades gravadas e duplicadas. O histórico pode ser exportado para CSV. Se o V permanecer ativo, o programa tenta confirmar automaticamente a gravação pendente antes de avançar. O atualizador valida o tamanho do executável e repete tentativas de substituição. O publicador confere tags locais e remotas e exige que a versão da tag seja igual a `APP_VERSION`, evitando releases com código de uma versão anterior.
+
+## Correção de bloqueio do atualizador — versão 1.0.7
+
+O atualizador aguarda o encerramento de todas as instâncias do executável, incluindo processos auxiliares, antes de substituir o arquivo instalado. A cópia espera 1,2 segundo após o encerramento e tenta novamente por até 20 segundos. Se outra janela continuar aberta, a mensagem informa os PIDs e orienta fechar o aplicativo. Para atualizar pela primeira vez a partir de uma versão anterior a 1.0.7, feche todas as janelas do programa e execute `INSTALAR.bat` do pacote da versão 1.0.7; depois disso, o botão de atualização usa o fluxo corrigido.
 
 ## Requisitos de publicação
 

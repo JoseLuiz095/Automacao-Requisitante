@@ -10,6 +10,12 @@ if (-not $source) {
     Write-Host 'Executavel nao encontrado. Extraia o pacote de release ou execute GERAR_EXE.bat primeiro.' -ForegroundColor Red
     exit 1
 }
+$runningApps = @(Get-Process -Name 'AutomacaoRequisitanteAuditor' -ErrorAction SilentlyContinue)
+if ($runningApps.Count -gt 0) {
+    $runningIds = ($runningApps | ForEach-Object { $_.Id }) -join ', '
+    Write-Host "Feche todas as janelas do aplicativo antes de instalar. PID(s): $runningIds" -ForegroundColor Yellow
+    exit 1
+}
 New-Item -ItemType Directory -Path $folder -Force | Out-Null
 Copy-Item -LiteralPath $source -Destination $target -Force
 $shell = New-Object -ComObject WScript.Shell
